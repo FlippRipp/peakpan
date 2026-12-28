@@ -124,10 +124,46 @@ interface DecodedTile {
   x: number;
   y: number;
   z: number;
-  data: Float32Array; // 256 x 256 elevations in meters
+  size: number;
+  provider: 'mapterhorn' | 'aws-terrarium';
+  data: Float32Array; // size x size elevations in meters
 }
 
 const tileCache = new Map<string, Promise<DecodedTile | null>>();
+
+async function decodeTerrariumResponse(
+  response: Response,
+  z: number,
+  x: number,
+  y: number,
+  provider: 'mapterhorn' | 'aws-terrarium'
+): Promise<DecodedTile | null> {
+  const blob = await response.blob();
+  const bitmap = await createImageBitmap(blob);
+  const size = bitmap.width || 256;
+
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) {
+    bitmap.close();
+    return null;
+  }
+
+  ctx.drawImage(bitmap, 0, 0, size, size);
+  bitmap.close();
+
+  const img = ctx.getImageData(0, 0, size, size).data;
+  const data = new Float32Array(size * size);
+  for (let i = 0; i < size * size; i++) {
+    const r = img[i * 4];
+    const g = img[i * 4 + 1];
+    const b = img[i * 4 + 2];
+    data[i] = r * 256 + g + b / 256 - 32768;
+  }
+  return { x, y, z, size, provider, data };
+}
 
 async function fetchTerrariumTile(z: number, x: number, y: number): Promise<DecodedTile | null> {
   const key = `${z}/${x}/${y}`;
@@ -135,31 +171,23 @@ async function fetchTerrariumTile(z: number, x: number, y: number): Promise<Deco
   if (cached) return cached;
 
   const promise = (async () => {
+    // Prefer Mapterhorn 512px open LiDAR tiles (real PNOA / EU LiDAR), fallback to AWS Terrarium
     try {
-      const url = `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`;
-      const response = await fetch(url, { mode: 'cors' });
-      if (!response.ok) return null;
-      const blob = await response.blob();
-      const bitmap = await createImageBitmap(blob);
-
-      const canvas = document.createElement('canvas');
-      canvas.width = 256;
-      canvas.height = 256;
-      const ctx = canvas.getContext('2d', { willReadFrequently: true });
-      if (!ctx) return null;
-
-      ctx.drawImage(bitmap, 0, 0, 256, 256);
-      bitmap.close();
-
-      const img = ctx.getImageData(0, 0, 256, 256).data;
-      const data = new Float32Array(256 * 256);
-      for (let i = 0; i < 256 * 256; i++) {
-        const r = img[i * 4];
-        const g = img[i * 4 + 1];
-        const b = img[i * 4 + 2];
-        data[i] = r * 256 + g + b / 256 - 32768;
+      const mhUrl = `https://tiles.mapterhorn.com/${z}/${x}/${y}.webp`;
+      const mhRes = await fetch(mhUrl, { mode: 'cors' });
+      if (mhRes.ok) {
+        const decoded = await decodeTerrariumResponse(mhRes, z, x, y, 'mapterhorn');
+        if (decoded) return decoded;
       }
-      return { x, y, z, data };
+    } catch {
+      // fall through to AWS Terrarium fallback
+    }
+
+    try {
+      const awsUrl = `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${x}/${y}.png`;
+      const awsRes = await fetch(awsUrl, { mode: 'cors' });
+      if (!awsRes.ok) return null;
+      return await decodeTerrariumResponse(awsRes, z, x, y, 'aws-terrarium');
     } catch {
       return null;
     }
@@ -170,8 +198,8 @@ async function fetchTerrariumTile(z: number, x: number, y: number): Promise<Deco
 }
 
 /**
- * Loads a 3x3 (or 5x5) grid of real AWS/Mapzen Terrarium elevation PNG tiles
- * centered on (lat, lon). Falls back to Gran Canaria synthetic DEM if offline.
+ * Loads a 3x3 (or 5x5) grid of high-resolution Mapterhorn LiDAR (512px) or AWS Terrarium
+ * elevation tiles centered on (lat, lon). Falls back to Gran Canaria synthetic DEM if offline.
  */
 export async function loadElevationField(
   lat: number,
@@ -218,19 +246,20 @@ export async function loadElevationField(
       const tile = tiles.get(`${tx}_${ty}`);
       if (!tile) return fallback.sampleElevation(sLat, sLon);
 
-      // Bilinear interpolation within tile
-      const px = Math.max(0, Math.min(254.999, (fx - tx) * 256));
-      const py = Math.max(0, Math.min(254.999, (fy - ty) * 256));
+      // Bilinear interpolation within tile (handles both 512px Mapterhorn and 256px AWS tiles)
+      const sz = tile.size;
+      const px = Math.max(0, Math.min(sz - 1.001, (fx - tx) * sz));
+      const py = Math.max(0, Math.min(sz - 1.001, (fy - ty) * sz));
       const x0 = Math.floor(px);
       const y0 = Math.floor(py);
       const u = px - x0;
       const v = py - y0;
 
       const d = tile.data;
-      const e00 = d[y0 * 256 + x0];
-      const e10 = d[y0 * 256 + (x0 + 1)];
-      const e01 = d[(y0 + 1) * 256 + x0];
-      const e11 = d[(y0 + 1) * 256 + (x0 + 1)];
+      const e00 = d[y0 * sz + x0];
+      const e10 = d[y0 * sz + (x0 + 1)];
+      const e01 = d[(y0 + 1) * sz + x0];
+      const e11 = d[(y0 + 1) * sz + (x0 + 1)];
 
       const top = e00 + (e10 - e00) * u;
       const bot = e01 + (e11 - e01) * u;

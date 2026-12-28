@@ -86,20 +86,18 @@ function createHighFidelity3DStyle(exaggeration: number): maplibregl.StyleSpecif
         maxzoom: 16,
         attribution: '© OpenStreetMap · OpenTopoMap',
       },
-      // AWS Terrarium DEM goes up to z=15 (~4.7m/px) for crisp 3D mountain ridges and barrancos
-      'terrarium-dem': {
+      // Mapterhorn open global LiDAR DEM (512px WebP, up to z=16, includes Spain PNOA & Nordic LiDAR)
+      'mapterhorn-dem': {
         type: 'raster-dem',
-        tiles: ['https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png'],
-        tileSize: 256,
+        url: 'https://tiles.mapterhorn.com/tilejson.json',
         encoding: 'terrarium',
-        maxzoom: 15,
+        tileSize: 512,
       },
-      'terrarium-hillshade': {
+      'mapterhorn-hillshade': {
         type: 'raster-dem',
-        tiles: ['https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png'],
-        tileSize: 256,
+        url: 'https://tiles.mapterhorn.com/tilejson.json',
         encoding: 'terrarium',
-        maxzoom: 15,
+        tileSize: 512,
       },
     },
     layers: [
@@ -114,43 +112,47 @@ function createHighFidelity3DStyle(exaggeration: number): maplibregl.StyleSpecif
         source: 'esri-satellite',
         paint: {
           'raster-opacity': 1,
-          'raster-contrast': 0.08,
-          'raster-saturation': 0.06,
         },
       },
       {
         id: 'layer-topo',
         type: 'raster',
         source: 'open-topo',
+        layout: {
+          visibility: 'none',
+        },
         paint: {
-          // Hybrid uses crisp satellite + multidirectional hillshade + OSM vector trails (no blurry raster wash)
-          'raster-opacity': 0,
+          'raster-opacity': 1,
         },
       },
       {
         id: 'layer-hillshade',
         type: 'hillshade',
-        source: 'terrarium-hillshade',
+        source: 'mapterhorn-hillshade',
+        layout: {
+          // Off by default on satellite (satellite already has natural sunlight & shadows); enabled subtly on Topo only
+          visibility: 'none',
+        },
         paint: {
-          'hillshade-method': 'multidirectional',
-          'hillshade-exaggeration': 0.62,
-          'hillshade-shadow-color': ['#0a1019', '#0f1622', '#121824', '#080d14'],
-          'hillshade-highlight-color': ['#fff7e6', '#ffe9c4', '#ffffff', '#fff0d6'],
-          'hillshade-illumination-anchor': 'map',
+          'hillshade-method': 'standard',
+          'hillshade-exaggeration': 0.22,
+          'hillshade-shadow-color': 'rgba(16, 22, 32, 0.45)',
+          'hillshade-highlight-color': 'rgba(255, 255, 255, 0)',
+          'hillshade-accent-color': 'rgba(16, 22, 32, 0.25)',
         },
       },
     ],
     terrain: {
-      source: 'terrarium-dem',
+      source: 'mapterhorn-dem',
       exaggeration,
     },
     sky: {
-      'sky-color': '#1c3b63',
-      'sky-horizon-blend': 0.45,
-      'horizon-color': '#d1ab88',
-      'horizon-fog-blend': 0.5,
-      'fog-color': '#52657a',
-      'fog-ground-blend': 0.15,
+      'sky-color': '#1e3c64',
+      'sky-horizon-blend': 0.42,
+      'horizon-color': '#c7b099',
+      'horizon-fog-blend': 0.45,
+      'fog-color': '#627385',
+      'fog-ground-blend': 0.12,
     },
   };
 }
@@ -360,45 +362,41 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Update basemap layer blend (Hybrid Sat+Trails / Pure Satellite / OpenTopoMap)
+  // Update basemap layer visibility (Sat+Topo / Pure Satellite / Topo)
+  // Using layout visibility (not just raster-opacity) guarantees instant 3D terrain drape repaint
+  // and avoids downloading unused tiles on mobile data.
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
 
-    if (mapStyle === 'satellite') {
-      map.setPaintProperty('layer-satellite', 'raster-opacity', 1);
-      map.setPaintProperty('layer-topo', 'raster-opacity', 0);
-      map.setPaintProperty('layer-hillshade', 'hillshade-exaggeration', 0.42);
-      if (map.getLayer('trail-network-line')) {
-        map.setLayoutProperty('trail-network-line', 'visibility', 'none');
-        map.setLayoutProperty('trail-network-casing', 'visibility', 'none');
-      }
-    } else if (mapStyle === 'topo') {
-      map.setPaintProperty('layer-satellite', 'raster-opacity', 0);
-      map.setPaintProperty('layer-topo', 'raster-opacity', 1);
-      map.setPaintProperty('layer-hillshade', 'hillshade-exaggeration', 0.48);
-      if (map.getLayer('trail-network-line')) {
-        map.setLayoutProperty('trail-network-line', 'visibility', 'visible');
-        map.setLayoutProperty('trail-network-casing', 'visibility', 'visible');
-      }
-    } else {
-      // hybrid (Topo + Sat): 100% sharp satellite + strong multidirectional 3D hillshade + crisp OSM vector trails!
-      map.setPaintProperty('layer-satellite', 'raster-opacity', 1);
-      map.setPaintProperty('layer-topo', 'raster-opacity', 0.14);
-      map.setPaintProperty('layer-hillshade', 'hillshade-exaggeration', 0.68);
-      if (map.getLayer('trail-network-line')) {
-        map.setLayoutProperty('trail-network-line', 'visibility', 'visible');
-        map.setLayoutProperty('trail-network-casing', 'visibility', 'visible');
-      }
+    const showSat = mapStyle === 'satellite' || mapStyle === 'hybrid';
+    const showTopo = mapStyle === 'topo';
+    const showTrails = mapStyle === 'hybrid' || mapStyle === 'topo';
+
+    if (map.getLayer('layer-satellite')) {
+      map.setLayoutProperty('layer-satellite', 'visibility', showSat ? 'visible' : 'none');
+      map.setPaintProperty('layer-satellite', 'raster-opacity', showSat ? 1 : 0);
     }
+    if (map.getLayer('layer-topo')) {
+      map.setLayoutProperty('layer-topo', 'visibility', showTopo ? 'visible' : 'none');
+      map.setPaintProperty('layer-topo', 'raster-opacity', showTopo ? 1 : 0);
+    }
+    if (map.getLayer('layer-hillshade')) {
+      map.setLayoutProperty('layer-hillshade', 'visibility', showTopo ? 'visible' : 'none');
+    }
+    if (map.getLayer('trail-network-line')) {
+      map.setLayoutProperty('trail-network-line', 'visibility', showTrails ? 'visible' : 'none');
+      map.setLayoutProperty('trail-network-casing', 'visibility', showTrails ? 'visible' : 'none');
+    }
+    map.triggerRepaint();
   }, [mapStyle, mapReady]);
 
   // Toggle 3D Terrain pitch & exaggeration
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
-    map.setTerrain(is3D ? { source: 'terrarium-dem', exaggeration: terrainExaggeration } : null);
-    map.easeTo({ pitch: is3D ? 68 : 0, duration: 500 });
+    map.setTerrain(is3D ? { source: 'mapterhorn-dem', exaggeration: terrainExaggeration } : null);
+    map.easeTo({ pitch: is3D ? 62 : 0, duration: 500 });
   }, [is3D, terrainExaggeration, mapReady]);
 
   // Sync trail network, reconstructed hike route, and peaks GeoJSON

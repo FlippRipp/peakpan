@@ -65,7 +65,7 @@ import { ElevationProfile } from './components/ElevationProfile';
 import { OnboardingView } from './components/OnboardingView';
 
 const PLAYBACK_SPEEDS = [0.25, 0.5, 1, 1.5];
-const RELIEF_LEVELS = [1.0, 1.5, 2.0];
+const RELIEF_LEVELS = [1.0, 1.25, 1.5];
 
 function formatTime(sec: number): string {
   const s = Math.max(0, Math.floor(sec));
@@ -119,7 +119,7 @@ export default function App() {
   );
   const [mapStyle, setMapStyle] = useState<MapLayerStyle>('hybrid');
   const [is3D, setIs3D] = useState<boolean>(true);
-  const [reliefIdx, setReliefIdx] = useState<number>(1); // default 1.5x crisp 3D mountain relief
+  const [reliefIdx, setReliefIdx] = useState<number>(0); // default 1.0x realistic LiDAR relief
   const [snapToTrails, setSnapToTrails] = useState<boolean>(true);
   const [hoveredSample, setHoveredSample] = useState<ElevationSample | null>(null);
 
