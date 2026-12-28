@@ -13,7 +13,9 @@ import {
   X,
 } from 'lucide-react';
 import type { Peak, SkylineMatchResult, VideoCalibration, Viewpoint } from '../types';
+import type { LocalMediaIndex, LocalMediaItem } from '../engine/localMedia';
 import type { InteractionMode } from './VideoPanViewport';
+import { LocalCameraPicker } from './LocalCameraPicker';
 
 export type DrawerTab = 'viewpoints' | 'import' | 'calibrate';
 
@@ -29,10 +31,15 @@ interface ControlDrawerProps {
   trackingProgress: number | null;
   lastSkylineResult: SkylineMatchResult | null;
   statusMessage: string | null;
+  localMedia: LocalMediaIndex | null;
+  loadingLocalMedia: boolean;
+  importing: boolean;
   onClose: () => void;
   onTabChange: (tab: DrawerTab) => void;
   onSelectViewpoint: (id: string) => void;
   onDeleteViewpoint: (id: string) => void;
+  onRefreshLocalMedia: () => void;
+  onImportLocalItems: (items: LocalMediaItem[]) => void;
   onImportFiles: (files: FileList | File[]) => void;
   onUpdateViewpoint: (id: string, patch: Partial<Viewpoint>) => void;
   onUpdateCalibration: (id: string, patch: Partial<VideoCalibration>) => void;
@@ -62,10 +69,15 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
   trackingProgress,
   lastSkylineResult,
   statusMessage,
+  localMedia,
+  loadingLocalMedia,
+  importing,
   onClose,
   onTabChange,
   onSelectViewpoint,
   onDeleteViewpoint,
+  onRefreshLocalMedia,
+  onImportLocalItems,
   onImportFiles,
   onUpdateViewpoint,
   onUpdateCalibration,
@@ -77,6 +89,7 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
   onImportProjectJson,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const rawFileInputRef = useRef<HTMLInputElement | null>(null);
   const jsonInputRef = useRef<HTMLInputElement | null>(null);
   const [dragging, setDragging] = useState(false);
 
@@ -292,8 +305,17 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
 
         {activeTab === 'import' && (
           <>
+            <LocalCameraPicker
+              localMedia={localMedia}
+              loadingIndex={loadingLocalMedia}
+              importing={importing}
+              compact
+              onRefresh={onRefreshLocalMedia}
+              onImportLocalItems={onImportLocalItems}
+            />
+
             <div className="section-card">
-              <h2 className="section-title">Import Hike Photos & Pixel Videos</h2>
+              <h2 className="section-title">Import Hike Photos &amp; Pixel Videos</h2>
               <div
                 className={`dropzone ${dragging ? 'dragging' : ''}`}
                 onClick={() => fileInputRef.current?.click()}
@@ -311,15 +333,35 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
                 }}
               >
                 <Film size={26} style={{ color: 'var(--accent-terracotta)' }} />
-                <div className="dropzone-title">Drop Pixel .mp4 videos & .jpg photos</div>
+                <div className="dropzone-title">Drop Pixel .mp4 videos &amp; .jpg photos</div>
                 <div className="dropzone-hint">
-                  100% local in your browser. PeakPan reads GPS, timestamps, compass heading, and focal length from EXIF & MP4 headers, guesses the walking trail on OpenStreetMap, and calculates distance + vertical gain/loss.
+                  100% local in your browser. PeakPan reads GPS, timestamps, compass heading, and focal length from EXIF &amp; MP4 headers, guesses the walking trail on OpenStreetMap, and calculates distance + vertical gain/loss.
                 </div>
               </div>
+              <button
+                type="button"
+                className="raw-browse-link"
+                disabled={importing}
+                onClick={() => rawFileInputRef.current?.click()}
+              >
+                Or browse raw files (avoids Android gallery GPS stripping)
+              </button>
               <input
                 ref={fileInputRef}
                 type="file"
                 accept="video/mp4,video/quicktime,video/*,image/jpeg,image/webp,image/*"
+                multiple
+                style={{ display: 'none' }}
+                onChange={(e) => {
+                  if (e.target.files && e.target.files.length > 0) {
+                    onImportFiles(e.target.files);
+                  }
+                  e.target.value = '';
+                }}
+              />
+              <input
+                ref={rawFileInputRef}
+                type="file"
                 multiple
                 style={{ display: 'none' }}
                 onChange={(e) => {

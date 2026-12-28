@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Columns2,
   Compass,
   Eye,
@@ -15,6 +16,7 @@ import {
   Sliders,
   Sparkles,
   Upload,
+  X,
 } from 'lucide-react';
 import type {
   ElevationSample,
@@ -53,6 +55,14 @@ import {
   defaultVideoHfovDeg,
   extractPhotoExif,
 } from './engine/exifMetadata';
+import {
+  extractMp4MetadataFromUrl,
+  extractPhotoExifFromUrl,
+  fetchLocalMediaIndex,
+  localMediaFileUrl,
+  type LocalMediaIndex,
+  type LocalMediaItem,
+} from './engine/localMedia';
 import { trackVideoPanMotion } from './engine/motionTracker';
 import {
   extractSkylineWithWeights,
@@ -159,6 +169,29 @@ export default function App() {
   const [trackingProgress, setTrackingProgress] = useState<number | null>(null);
   const [lastSkylineResult, setLastSkylineResult] = useState<SkylineMatchResult | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [gpsWarning, setGpsWarning] = useState<string | null>(null);
+  const [localMedia, setLocalMedia] = useState<LocalMediaIndex | null>(null);
+  const [loadingLocalMedia, setLoadingLocalMedia] = useState<boolean>(false);
+
+  const handleRefreshLocalMedia = useCallback(async () => {
+    setLoadingLocalMedia(true);
+    try {
+      const idx = await fetchLocalMediaIndex();
+      setLocalMedia(idx);
+    } finally {
+      setLoadingLocalMedia(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetchLocalMediaIndex().then((idx) => {
+      if (!cancelled) setLocalMedia(idx);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const activeViewpoint = useMemo(
     () => viewpoints.find((v) => v.id === activeId) ?? viewpoints[0] ?? null,
@@ -356,13 +389,14 @@ export default function App() {
     setCurrentTime(4.8);
     setIsPlaying(true);
     setWorkspaceView(window.innerWidth >= 980 ? 'split' : 'route');
+    setGpsWarning(null);
     setStatusMessage(null);
   }, []);
 
   const handleResetToOnboarding = useCallback(() => {
     viewpoints.forEach((v) => {
-      if (v.videoUrl) URL.revokeObjectURL(v.videoUrl);
-      if (v.imageUrl) URL.revokeObjectURL(v.imageUrl);
+      if (v.videoUrl?.startsWith('blob:')) URL.revokeObjectURL(v.videoUrl);
+      if (v.imageUrl?.startsWith('blob:')) URL.revokeObjectURL(v.imageUrl);
     });
     autoTrackedIdsRef.current.clear();
     autoAlignedIdsRef.current.clear();
@@ -372,6 +406,7 @@ export default function App() {
     setDrawerOpen(false);
     setInteractionMode('view');
     setLastSkylineResult(null);
+    setGpsWarning(null);
     setStatusMessage(null);
   }, [viewpoints]);
 
@@ -555,10 +590,181 @@ export default function App() {
         setWorkspaceView(window.innerWidth >= 980 ? 'split' : 'route');
         setDrawerOpen(false);
 
+        const missingGpsCount = added.length - userGeotagged.length;
+        if (missingGpsCount > 0) {
+          setGpsWarning(
+            `${missingGpsCount} of ${added.length} file${added.length > 1 ? 's' : ''} arrived without GPS (Android's gallery picker strips location & compass). Use Phone Camera (Termux) or "Browse raw files" to keep GPS intact.`
+          );
+        } else {
+          setGpsWarning(null);
+        }
+
         setStatusMessage(
           userGeotagged.length > 0
             ? `Imported ${added.length} stop${added.length > 1 ? 's' : ''} (${userGeotagged.length} geotagged). Route plotted on 3D map.`
             : `Imported ${added.length} file${added.length > 1 ? 's' : ''} without embedded GPS. Tap Align → Peaks to set coordinates.`
+        );
+      } finally {
+        setImporting(false);
+      }
+    },
+    [activeViewpoint?.location]
+  );
+
+  // Load raw untouched photos & Pixel videos straight from local Termux DCIM/Camera via HTTP Range
+  const handleImportLocalItems = useCallback(
+    async (items: LocalMediaItem[]) => {
+      if (items.length === 0) return;
+
+      setImporting(true);
+      setStatusMessage(`Reading raw GPS & EXIF from ${items.length} phone camera file${items.length > 1 ? 's' : ''}…`);
+
+      try {
+        const added: Viewpoint[] = [];
+        const fallbackLoc = activeViewpoint?.location ?? { lat: 27.9685, lon: -15.6114, alt: 1813 };
+        let elevFieldCache: ElevationField | null = null;
+        let elevCacheOrigin: { lat: number; lon: number } | null = null;
+
+        const getGroundAlt = async (lat: number, lon: number): Promise<number> => {
+          if (
+            !elevFieldCache ||
+            !elevCacheOrigin ||
+            Math.abs(elevCacheOrigin.lat - lat) > 0.08 ||
+            Math.abs(elevCacheOrigin.lon - lon) > 0.08
+          ) {
+            elevFieldCache = await loadElevationField(lat, lon, 11, 1);
+            elevCacheOrigin = { lat, lon };
+          }
+          return Math.round(elevFieldCache.sampleElevation(lat, lon));
+        };
+
+        for (const item of items) {
+          const url = localMediaFileUrl(item.name);
+          const baseName = item.displayName.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ');
+
+          if (item.kind === 'video') {
+            const [meta, dims] = await Promise.all([
+              extractMp4MetadataFromUrl(url, item.size).catch(
+                () => ({} as Awaited<ReturnType<typeof extractMp4MetadataFromUrl>>)
+              ),
+              probeVideoDimensions(url),
+            ]);
+
+            const hasGps = Boolean(meta.location);
+            const loc = meta.location ? { ...meta.location } : { ...fallbackLoc };
+            if (hasGps && (!loc.alt || Math.abs(loc.alt) < 1)) {
+              loc.alt = await getGroundAlt(loc.lat, loc.lon);
+            }
+
+            const videoHfov = defaultVideoHfovDeg(dims.width, dims.height);
+
+            added.push({
+              id: `vp-vid-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              name: baseName,
+              subtitle: hasGps ? 'Pixel Video · Raw GPS' : 'Video · no GPS in file',
+              location: loc,
+              cameraHeightM: 1.7,
+              source: 'video',
+              videoUrl: url,
+              fileName: item.displayName,
+              durationSec: meta.durationSec && meta.durationSec > 0 ? meta.durationSec : dims.duration,
+              width: dims.width,
+              height: dims.height,
+              recordedAt: meta.creationTime ?? new Date(item.mtimeMs).toISOString(),
+              gpsSource: hasGps ? 'mp4-metadata' : 'manual',
+              motionTracked: false,
+              calibration: {
+                startYawDeg: 0,
+                basePitchDeg: 0,
+                rollDeg: 0,
+                hfovDeg: videoHfov,
+                panRateScale: 1,
+                linearSweepDeg: 0,
+                keyframes: [],
+                calibratedBy: 'default',
+              },
+            });
+          } else {
+            const [exif, dims] = await Promise.all([
+              extractPhotoExifFromUrl(url, item.size).catch(
+                () => ({} as Awaited<ReturnType<typeof extractPhotoExifFromUrl>>)
+              ),
+              probeImageDimensions(url),
+            ]);
+
+            const hasGps = Boolean(exif.location);
+            const loc = exif.location ? { ...exif.location } : { ...fallbackLoc };
+            if (hasGps && (!loc.alt || Math.abs(loc.alt) < 1)) {
+              loc.alt = await getGroundAlt(loc.lat, loc.lon);
+            }
+
+            const photoHfov = computeHorizontalFovDeg(
+              exif.focalLength35mm ?? 24,
+              dims.width,
+              dims.height,
+              exif.digitalZoomRatio ?? 1
+            );
+
+            added.push({
+              id: `vp-img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+              name: baseName,
+              subtitle: hasGps
+                ? `Photo${exif.headingDeg !== undefined ? ` · Compass ${Math.round(exif.headingDeg)}°` : ' · Raw EXIF GPS'}`
+                : 'Photo · no GPS in file',
+              location: loc,
+              cameraHeightM: 1.7,
+              source: 'photo',
+              imageUrl: url,
+              fileName: item.displayName,
+              durationSec: 1,
+              width: dims.width,
+              height: dims.height,
+              recordedAt: exif.creationTime ?? new Date(item.mtimeMs).toISOString(),
+              gpsSource: hasGps ? 'exif-metadata' : 'manual',
+              motionTracked: true,
+              calibration: {
+                startYawDeg: exif.headingDeg ?? 0,
+                basePitchDeg: 0,
+                rollDeg: 0,
+                hfovDeg: photoHfov,
+                panRateScale: 1,
+                linearSweepDeg: 0,
+                keyframes: [],
+                calibratedBy: exif.headingDeg !== undefined ? 'exif-compass' : 'default',
+              },
+            });
+          }
+        }
+
+        const userGeotagged = added.filter((v) => v.gpsSource === 'mp4-metadata' || v.gpsSource === 'exif-metadata');
+        setViewpoints((prev) => {
+          const onlyDemos = prev.length > 0 && prev.every((v) => v.source === 'demo');
+          if (prev.length === 0 || (onlyDemos && userGeotagged.length >= 1)) {
+            return added;
+          }
+          return [...added, ...prev];
+        });
+
+        setActiveId(added[0].id);
+        setCurrentTime(0);
+        setIsPlaying(false);
+        setShowDemOverlay(true);
+        setWorkspaceView(window.innerWidth >= 980 ? 'split' : 'route');
+        setDrawerOpen(false);
+
+        const missingGpsCount = added.length - userGeotagged.length;
+        if (missingGpsCount > 0) {
+          setGpsWarning(
+            `${missingGpsCount} of ${added.length} camera file${added.length > 1 ? 's' : ''} had no GPS saved on disk (check "Save location" in Pixel Camera settings).`
+          );
+        } else {
+          setGpsWarning(null);
+        }
+
+        setStatusMessage(
+          userGeotagged.length > 0
+            ? `Loaded ${added.length} raw camera stop${added.length > 1 ? 's' : ''} (${userGeotagged.length} geotagged). Route plotted on 3D map.`
+            : `Loaded ${added.length} file${added.length > 1 ? 's' : ''} with no embedded GPS on disk.`
         );
       } finally {
         setImporting(false);
@@ -926,10 +1132,11 @@ export default function App() {
 
   const handleDeleteViewpoint = useCallback(
     (id: string) => {
+      videoSkylinesRef.current.delete(id);
       setViewpoints((prev) => {
         const target = prev.find((v) => v.id === id);
-        if (target?.videoUrl) URL.revokeObjectURL(target.videoUrl);
-        if (target?.imageUrl) URL.revokeObjectURL(target.imageUrl);
+        if (target?.videoUrl?.startsWith('blob:')) URL.revokeObjectURL(target.videoUrl);
+        if (target?.imageUrl?.startsWith('blob:')) URL.revokeObjectURL(target.imageUrl);
         const next = prev.filter((v) => v.id !== id);
         if (next.length === 0) {
           setActiveId('');
@@ -984,6 +1191,10 @@ export default function App() {
       <OnboardingView
         importing={importing}
         statusMessage={statusMessage}
+        localMedia={localMedia}
+        loadingLocalMedia={loadingLocalMedia}
+        onRefreshLocalMedia={handleRefreshLocalMedia}
+        onImportLocalItems={handleImportLocalItems}
         onImportFiles={handleImportFiles}
         onLoadDemo={handleLoadDemo}
         onImportProjectJson={handleImportProjectJson}
@@ -1210,6 +1421,33 @@ export default function App() {
         )}
       </div>
 
+      {gpsWarning && (
+        <div className="gps-warning-bar" role="alert">
+          <AlertTriangle size={14} className="gps-warning-ic" />
+          <span className="gps-warning-text">{gpsWarning}</span>
+          {localMedia?.available && (
+            <button
+              type="button"
+              className="gps-warning-btn"
+              onClick={() => {
+                setDrawerTab('import');
+                setDrawerOpen(true);
+              }}
+            >
+              Phone Camera
+            </button>
+          )}
+          <button
+            type="button"
+            className="gps-warning-close"
+            aria-label="Dismiss GPS warning"
+            onClick={() => setGpsWarning(null)}
+          >
+            <X size={13} />
+          </button>
+        </div>
+      )}
+
       {/* Row 3: Unobstructed Main Workspace + Slide-over Control Drawer */}
       <main className="app-main">
         <div className="workspace-panes">
@@ -1399,10 +1637,15 @@ export default function App() {
           trackingProgress={trackingProgress}
           lastSkylineResult={lastSkylineResult}
           statusMessage={statusMessage}
+          localMedia={localMedia}
+          loadingLocalMedia={loadingLocalMedia}
+          importing={importing}
           onClose={() => setDrawerOpen(false)}
           onTabChange={setDrawerTab}
           onSelectViewpoint={handleJumpToViewpoint}
           onDeleteViewpoint={handleDeleteViewpoint}
+          onRefreshLocalMedia={handleRefreshLocalMedia}
+          onImportLocalItems={handleImportLocalItems}
           onImportFiles={handleImportFiles}
           onUpdateViewpoint={handleUpdateViewpoint}
           onUpdateCalibration={handleUpdateCalibration}

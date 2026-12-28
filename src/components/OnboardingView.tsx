@@ -1,9 +1,15 @@
 import React, { useRef, useState } from 'react';
 import { Compass, FolderOpen, Map as MapIcon, Mountain, Route, Upload } from 'lucide-react';
+import type { LocalMediaIndex, LocalMediaItem } from '../engine/localMedia';
+import { LocalCameraPicker } from './LocalCameraPicker';
 
 interface OnboardingViewProps {
   importing: boolean;
   statusMessage: string | null;
+  localMedia: LocalMediaIndex | null;
+  loadingLocalMedia: boolean;
+  onRefreshLocalMedia: () => void;
+  onImportLocalItems: (items: LocalMediaItem[]) => void;
   onImportFiles: (files: FileList | File[]) => void;
   onLoadDemo: () => void;
   onImportProjectJson: (file: File) => void;
@@ -12,11 +18,16 @@ interface OnboardingViewProps {
 export const OnboardingView: React.FC<OnboardingViewProps> = ({
   importing,
   statusMessage,
+  localMedia,
+  loadingLocalMedia,
+  onRefreshLocalMedia,
+  onImportLocalItems,
   onImportFiles,
   onLoadDemo,
   onImportProjectJson,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const rawFileInputRef = useRef<HTMLInputElement | null>(null);
   const jsonInputRef = useRef<HTMLInputElement | null>(null);
   const [dragging, setDragging] = useState(false);
 
@@ -51,10 +62,19 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
         </div>
 
         <p className="onboarding-desc">
-          Upload geotagged photos and Pixel pan videos from your hike. PeakPan reconstructs the
+          Load geotagged photos and Pixel pan videos from your hike. PeakPan reconstructs the
           trail you walked on a 3D map, calculates distance &amp; vertical climb, and pins every
           stop and summit inside your shots.
         </p>
+
+        {/* Direct Phone Camera loader when running locally in Termux (bypasses Android Photo Picker GPS stripping!) */}
+        <LocalCameraPicker
+          localMedia={localMedia}
+          loadingIndex={loadingLocalMedia}
+          importing={importing}
+          onRefresh={onRefreshLocalMedia}
+          onImportLocalItems={onImportLocalItems}
+        />
 
         <div
           id="onboarding-dropzone"
@@ -92,10 +112,34 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
           </div>
         </div>
 
+        <button
+          type="button"
+          className="raw-browse-link"
+          disabled={importing}
+          onClick={() => rawFileInputRef.current?.click()}
+        >
+          <FolderOpen size={13} />
+          <span>Or browse raw files (avoids Android gallery GPS stripping)</span>
+        </button>
+
         <input
           ref={fileInputRef}
           type="file"
           accept="video/mp4,video/quicktime,video/*,image/jpeg,image/webp,image/*"
+          multiple
+          style={{ display: 'none' }}
+          onChange={(e) => {
+            if (e.target.files && e.target.files.length > 0) {
+              onImportFiles(e.target.files);
+            }
+            e.target.value = '';
+          }}
+        />
+
+        {/* Unfiltered input encourages Android Chrome to open Files (ACTION_OPEN_DOCUMENT) instead of Photo Picker */}
+        <input
+          ref={rawFileInputRef}
+          type="file"
           multiple
           style={{ display: 'none' }}
           onChange={(e) => {

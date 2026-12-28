@@ -1543,3 +1543,365 @@ select {
     text-overflow: ellipsis;
   }
 }
+
+/* =========================================================
+   Termux Phone Camera Picker & Missing-GPS Warning Bar
+   ========================================================= */
+.local-camera-card {
+  background: hsla(164, 34%, 14%, 0.45);
+  border: 1px solid hsla(162, 55%, 52%, 0.35);
+  border-radius: 12px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.local-camera-card.compact {
+  padding: 10px;
+}
+
+.local-camera-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.local-camera-title-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+
+.local-camera-ic {
+  color: var(--accent-sage);
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.local-camera-title {
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.local-camera-sub {
+  font-size: 0.71rem;
+  color: var(--ink-secondary);
+  line-height: 1.35;
+}
+
+.local-refresh-btn {
+  border: 1px solid var(--border-subtle);
+  background: hsla(220, 15%, 12%, 0.65);
+  color: var(--ink-secondary);
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.local-refresh-btn:hover {
+  color: var(--ink-primary);
+  border-color: var(--border-strong);
+}
+
+.local-camera-setup-note {
+  font-size: 0.74rem;
+  line-height: 1.45;
+  color: var(--ink-secondary);
+  background: hsla(220, 16%, 9%, 0.65);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+
+.local-camera-setup-note code {
+  color: var(--accent-sage);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+}
+
+.local-date-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.local-date-group {
+  background: hsla(220, 16%, 10%, 0.72);
+  border: 1px solid var(--border-subtle);
+  border-radius: 9px;
+  overflow: hidden;
+}
+
+.local-date-group.expanded {
+  border-color: hsla(162, 55%, 52%, 0.45);
+}
+
+.local-date-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 8px;
+}
+
+.local-date-expand-btn {
+  border: none;
+  background: transparent;
+  color: var(--ink-primary);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+  text-align: left;
+  cursor: pointer;
+  padding: 2px 0;
+}
+
+.local-date-label {
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--ink-primary);
+  white-space: nowrap;
+}
+
+.local-date-meta {
+  font-size: 0.71rem;
+  color: var(--ink-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.local-load-day-btn {
+  border: none;
+  background: var(--accent-terracotta);
+  color: #16110d;
+  font-size: 0.72rem;
+  font-weight: 700;
+  padding: 5px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.local-load-day-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.local-file-drawer {
+  border-top: 1px solid var(--border-subtle);
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  background: hsla(220, 18%, 8%, 0.7);
+}
+
+.local-file-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.local-filter-chip {
+  border: 1px solid var(--border-subtle);
+  background: hsla(220, 14%, 14%, 0.8);
+  color: var(--ink-secondary);
+  font-size: 0.68rem;
+  padding: 3px 8px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+
+.local-filter-chip:hover {
+  color: var(--ink-primary);
+  border-color: var(--border-strong);
+}
+
+.local-file-scroll {
+  max-height: 170px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.local-file-row {
+  border: 1px solid transparent;
+  background: hsla(220, 14%, 13%, 0.55);
+  color: var(--ink-secondary);
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 7px;
+  border-radius: 6px;
+  cursor: pointer;
+  text-align: left;
+  font-size: 0.72rem;
+}
+
+.local-file-row.checked {
+  background: hsla(164, 34%, 18%, 0.5);
+  border-color: hsla(162, 55%, 52%, 0.35);
+  color: var(--ink-primary);
+}
+
+.local-check {
+  width: 15px;
+  height: 15px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.local-check.checked {
+  background: var(--accent-sage);
+  border-color: var(--accent-sage);
+  color: #0f1615;
+}
+
+.local-kind-ic {
+  flex-shrink: 0;
+}
+
+.local-kind-ic.video {
+  color: var(--accent-terracotta);
+}
+
+.local-kind-ic.photo {
+  color: var(--accent-sage);
+}
+
+.local-file-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+}
+
+.local-file-size {
+  font-family: var(--font-mono);
+  font-size: 0.66rem;
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+
+.local-load-selected-btn {
+  border: none;
+  background: var(--accent-sage);
+  color: #0d1614;
+  font-weight: 700;
+  font-size: 0.76rem;
+  padding: 8px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+}
+
+.local-load-selected-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.local-more-dates-btn {
+  border: 1px dashed var(--border-subtle);
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 0.72rem;
+  padding: 5px 8px;
+  border-radius: 7px;
+  cursor: pointer;
+}
+
+.raw-browse-link {
+  border: none;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 0.73rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  cursor: pointer;
+  padding: 2px 4px;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.raw-browse-link:hover {
+  color: var(--ink-primary);
+}
+
+.gps-warning-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  background: hsla(34, 78%, 22%, 0.92);
+  border-bottom: 1px solid hsla(34, 88%, 55%, 0.45);
+  color: #ffe8c8;
+  font-size: 0.74rem;
+  line-height: 1.3;
+  flex-shrink: 0;
+}
+
+.gps-warning-ic {
+  color: #ffb84d;
+  flex-shrink: 0;
+}
+
+.gps-warning-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.gps-warning-btn {
+  border: 1px solid hsla(34, 90%, 62%, 0.65);
+  background: hsla(34, 90%, 52%, 0.22);
+  color: #fff3e0;
+  font-size: 0.7rem;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.gps-warning-close {
+  border: none;
+  background: transparent;
+  color: #ffd8a3;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  padding: 2px;
+  flex-shrink: 0;
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.spin {
+  animation: spin 0.9s linear infinite;
+}
+
