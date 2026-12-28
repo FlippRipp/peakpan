@@ -1,9 +1,11 @@
 import type { PanKeyframe } from '../types';
+import { extractSkylineWithWeights, type VideoSkylineSample } from './skylineMatcher';
 
 export interface MotionTrackResult {
   keyframes: PanKeyframe[];
   totalSweepDeg: number;
   maxPitchDeltaDeg: number;
+  sampledSkylines: VideoSkylineSample[];
 }
 
 /**
@@ -195,8 +197,9 @@ export async function trackVideoPanMotion(
   const duration = Math.max(Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 1, 0.2);
   const aspect = video.videoWidth && video.videoHeight ? video.videoWidth / video.videoHeight : 16 / 9;
 
-  const w = 200;
-  const h = Math.max(80, Math.round(w / aspect));
+  // Use crisp width for both portrait (9:16) and landscape (16:9) Pixel videos
+  const w = aspect < 1 ? 168 : 220;
+  const h = Math.max(96, Math.min(360, Math.round(w / aspect)));
   const canvas = document.createElement('canvas');
   canvas.width = w;
   canvas.height = h;
@@ -207,8 +210,15 @@ export async function trackVideoPanMotion(
   const degPerPxX = hfovDeg / w;
   const vfovDeg = (2 * Math.atan(Math.tan((hfovDeg * Math.PI) / 360) / aspect) * 180) / Math.PI;
   const degPerPxY = vfovDeg / h;
+  const maxDx = Math.max(24, Math.min(44, Math.floor(w * 0.22)));
+  const maxDy = Math.max(8, Math.min(18, Math.floor(h * 0.08)));
+
+  // Capture ~8 evenly spaced skylines across the pan video for multi-frame panoramic DEM alignment
+  const targetSkylineSamples = Math.min(9, Math.max(4, Math.round(duration * 0.9)));
+  const skylineStride = Math.max(1, Math.floor((sampleCount - 1) / Math.max(1, targetSkylineSamples - 1)));
 
   const keyframes: PanKeyframe[] = [];
+  const sampledSkylines: VideoSkylineSample[] = [];
   let prevGray: Float32Array | null = null;
   let cumYaw = 0;
   let cumPitch = 0;
@@ -222,7 +232,7 @@ export async function trackVideoPanMotion(
     const currGray = imageDataToGray(frame.data, w, h);
 
     if (prevGray) {
-      const shift = estimateFrameShift(prevGray, currGray, w, h);
+      const shift = estimateFrameShift(prevGray, currGray, w, h, maxDx, maxDy);
       // Only trust shift if correlation is reasonably coherent
       if (shift.score > 0.25) {
         cumYaw += shift.dx * degPerPxX;
@@ -231,11 +241,24 @@ export async function trackVideoPanMotion(
       }
     }
 
+    const dYaw = Number(cumYaw.toFixed(3));
+    const dPitch = Number(cumPitch.toFixed(3));
     keyframes.push({
       timeSec: t,
-      deltaYawDeg: Number(cumYaw.toFixed(3)),
-      deltaPitchDeg: Number(cumPitch.toFixed(3)),
+      deltaYawDeg: dYaw,
+      deltaPitchDeg: dPitch,
     });
+
+    if (i % skylineStride === 0 || i === sampleCount - 1) {
+      const { skylineNormY, weights } = extractSkylineWithWeights(frame, 64);
+      sampledSkylines.push({
+        timeSec: t,
+        deltaYawDeg: dYaw,
+        deltaPitchDeg: dPitch,
+        skylineNormY,
+        weights,
+      });
+    }
 
     prevGray = currGray;
     options?.onProgress?.((i + 1) / sampleCount);
@@ -246,5 +269,6 @@ export async function trackVideoPanMotion(
     keyframes,
     totalSweepDeg: Number(cumYaw.toFixed(2)),
     maxPitchDeltaDeg: Number(maxPitchDelta.toFixed(2)),
+    sampledSkylines,
   };
 }

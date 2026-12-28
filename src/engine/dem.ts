@@ -198,8 +198,10 @@ async function fetchTerrariumTile(z: number, x: number, y: number): Promise<Deco
 }
 
 /**
- * Loads a 3x3 (or 5x5) grid of high-resolution Mapterhorn LiDAR (512px) or AWS Terrarium
- * elevation tiles centered on (lat, lon). Falls back to Gran Canaria synthetic DEM if offline.
+ * Loads a dual-scale grid of Mapterhorn LiDAR (512px WebP) or AWS Terrarium elevation tiles:
+ * - Near high-resolution ring at `zoom + 2` (default z=13, ~8.5 m/px) for crisp nearby crags & summits
+ * - Wide context ring at `zoom` (default z=11, ~34 m/px, ~30–40 km reach) for distant ridges
+ * Falls back to Gran Canaria synthetic DEM if offline.
  */
 export async function loadElevationField(
   lat: number,
@@ -211,59 +213,71 @@ export async function loadElevationField(
     return createGranCanariaSyntheticDem();
   }
 
-  const cx = Math.floor(lonToTileX(lon, zoom));
-  const cy = Math.floor(latToTileY(lat, zoom));
-  const maxTile = (1 << zoom) - 1;
+  const nearZoom = Math.min(14, zoom + 2);
+  const zoomRings: Array<{ z: number; radius: number }> = [
+    { z: nearZoom, radius: 1 },
+    { z: zoom, radius: radiusTiles },
+  ];
 
   const requests: Array<Promise<DecodedTile | null>> = [];
-  for (let dy = -radiusTiles; dy <= radiusTiles; dy++) {
-    for (let dx = -radiusTiles; dx <= radiusTiles; dx++) {
-      const tx = ((cx + dx) % (maxTile + 1) + (maxTile + 1)) % (maxTile + 1);
-      const ty = Math.max(0, Math.min(maxTile, cy + dy));
-      requests.push(fetchTerrariumTile(zoom, tx, ty));
+  for (const ring of zoomRings) {
+    const cx = Math.floor(lonToTileX(lon, ring.z));
+    const cy = Math.floor(latToTileY(lat, ring.z));
+    const maxTile = (1 << ring.z) - 1;
+    for (let dy = -ring.radius; dy <= ring.radius; dy++) {
+      for (let dx = -ring.radius; dx <= ring.radius; dx++) {
+        const tx = ((cx + dx) % (maxTile + 1) + (maxTile + 1)) % (maxTile + 1);
+        const ty = Math.max(0, Math.min(maxTile, cy + dy));
+        requests.push(fetchTerrariumTile(ring.z, tx, ty));
+      }
     }
   }
 
   const results = await Promise.all(requests);
-  const tiles = new Map<string, DecodedTile>();
+  const tilesByKey = new Map<string, DecodedTile>();
   for (const t of results) {
-    if (t) tiles.set(`${t.x}_${t.y}`, t);
+    if (t) tilesByKey.set(`${t.z}_${t.x}_${t.y}`, t);
   }
 
-  if (tiles.size === 0) {
+  if (tilesByKey.size === 0) {
     return createGranCanariaSyntheticDem();
   }
 
   const fallback = createGranCanariaSyntheticDem();
+  const sampleOrder = nearZoom !== zoom ? [nearZoom, zoom] : [zoom];
 
   return {
     source: 'terrarium',
     sampleElevation(sLat: number, sLon: number): number {
-      const fx = lonToTileX(sLon, zoom);
-      const fy = latToTileY(sLat, zoom);
-      const tx = Math.floor(fx);
-      const ty = Math.floor(fy);
-      const tile = tiles.get(`${tx}_${ty}`);
-      if (!tile) return fallback.sampleElevation(sLat, sLon);
+      for (let zi = 0; zi < sampleOrder.length; zi++) {
+        const z = sampleOrder[zi];
+        const fx = lonToTileX(sLon, z);
+        const fy = latToTileY(sLat, z);
+        const tx = Math.floor(fx);
+        const ty = Math.floor(fy);
+        const tile = tilesByKey.get(`${z}_${tx}_${ty}`);
+        if (!tile) continue;
 
-      // Bilinear interpolation within tile (handles both 512px Mapterhorn and 256px AWS tiles)
-      const sz = tile.size;
-      const px = Math.max(0, Math.min(sz - 1.001, (fx - tx) * sz));
-      const py = Math.max(0, Math.min(sz - 1.001, (fy - ty) * sz));
-      const x0 = Math.floor(px);
-      const y0 = Math.floor(py);
-      const u = px - x0;
-      const v = py - y0;
+        // Bilinear interpolation within tile (handles both 512px Mapterhorn and 256px AWS tiles)
+        const sz = tile.size;
+        const px = Math.max(0, Math.min(sz - 1.001, (fx - tx) * sz));
+        const py = Math.max(0, Math.min(sz - 1.001, (fy - ty) * sz));
+        const x0 = Math.floor(px);
+        const y0 = Math.floor(py);
+        const u = px - x0;
+        const v = py - y0;
 
-      const d = tile.data;
-      const e00 = d[y0 * sz + x0];
-      const e10 = d[y0 * sz + (x0 + 1)];
-      const e01 = d[(y0 + 1) * sz + x0];
-      const e11 = d[(y0 + 1) * sz + (x0 + 1)];
+        const d = tile.data;
+        const e00 = d[y0 * sz + x0];
+        const e10 = d[y0 * sz + (x0 + 1)];
+        const e01 = d[(y0 + 1) * sz + x0];
+        const e11 = d[(y0 + 1) * sz + (x0 + 1)];
 
-      const top = e00 + (e10 - e00) * u;
-      const bot = e01 + (e11 - e01) * u;
-      return top + (bot - top) * v;
+        const top = e00 + (e10 - e00) * u;
+        const bot = e01 + (e11 - e01) * u;
+        return top + (bot - top) * v;
+      }
+      return fallback.sampleElevation(sLat, sLon);
     },
   };
 }
@@ -278,20 +292,29 @@ export function computeHorizonProfile(
   cameraHeightM = 1.7,
   options?: { stepDeg?: number; maxDistanceM?: number }
 ): HorizonProfile {
-  const stepDeg = options?.stepDeg ?? 0.5;
-  const maxDistM = options?.maxDistanceM ?? 36000;
+  const stepDeg = options?.stepDeg ?? 0.25;
+  const maxDistM = options?.maxDistanceM ?? 42000;
   const count = Math.round(360 / stepDeg);
 
   const elevationsDeg = new Float32Array(count);
   const distancesM = new Float32Array(count);
 
-  const groundAlt = origin.alt > 0 ? origin.alt : dem.sampleElevation(origin.lat, origin.lon);
+  // When using real LiDAR/Terrarium DEM tiles, always lock the observer's ground elevation
+  // to the DEM datum itself so Android's WGS84-vs-MSL geoid offset (+46m in Canary Islands)
+  // and GPS vertical jitter never float the virtual camera above the ridge!
+  const demGround = dem.sampleElevation(origin.lat, origin.lon);
+  const groundAlt =
+    dem.source === 'terrarium' && Number.isFinite(demGround) && demGround > -200
+      ? demGround
+      : origin.alt > 0
+        ? origin.alt
+        : demGround;
   const eyeAlt = groundAlt + cameraHeightM;
   const cosLat0 = Math.cos(origin.lat * DEG2RAD);
 
   // Distance bands for internal visual ridge contours
   const bandRanges: Array<[number, number]> = [
-    [450, 2200],
+    [350, 2200],
     [2200, 6000],
     [6000, 14000],
     [14000, maxDistM],
@@ -300,10 +323,10 @@ export function computeHorizonProfile(
 
   // Precompute logarithmic distance steps for crisp near detail + far reach
   const distSteps: number[] = [];
-  let d = 120;
+  let d = 55;
   while (d <= maxDistM) {
     distSteps.push(d);
-    d += d < 1500 ? 65 : d < 6000 ? 140 : d < 16000 ? 280 : 520;
+    d += d < 800 ? 25 : d < 2500 ? 55 : d < 8000 ? 130 : d < 18000 ? 260 : 500;
   }
 
   for (let i = 0; i < count; i++) {

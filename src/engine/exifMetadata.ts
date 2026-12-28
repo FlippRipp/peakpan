@@ -3,10 +3,39 @@ import type { GeoPoint } from '../types';
 export interface ExifPhotoMetadata {
   location?: GeoPoint;
   headingDeg?: number; // GPSImgDirection (0..360)
-  hfovDeg?: number; // Derived from FocalLengthIn35mmFilm if present
+  hfovDeg?: number; // Derived from FocalLengthIn35mmFilm if present (landscape default before dims known)
   focalLength35mm?: number;
+  digitalZoomRatio?: number;
   creationTime?: string;
   cameraModel?: string;
+}
+
+/**
+ * Computes exact horizontal FOV (degrees) from 35mm equivalent focal length,
+ * digital zoom ratio, and actual rendered image width/height (handles portrait vs landscape!).
+ */
+export function computeHorizontalFovDeg(
+  focalLength35mm: number,
+  width: number,
+  height: number,
+  digitalZoomRatio = 1
+): number {
+  const aspect = width > 0 && height > 0 ? width / height : 4 / 3;
+  // 35mm full-frame diagonal = sqrt(36^2 + 24^2) = 43.2666mm
+  const sensorWidthMm = (43.2666 * aspect) / Math.hypot(aspect, 1);
+  const zoom = Number.isFinite(digitalZoomRatio) && digitalZoomRatio > 1 ? digitalZoomRatio : 1;
+  const effFocal = Math.max(8, focalLength35mm * zoom);
+  const hfov = (2 * Math.atan(sensorWidthMm / (2 * effFocal)) * 180) / Math.PI;
+  return Number(Math.max(5, Math.min(130, hfov)).toFixed(1));
+}
+
+/**
+ * Default Pixel 1x wide-angle video HFOV accounting for portrait (9:16) vs landscape (16:9).
+ */
+export function defaultVideoHfovDeg(width: number, height: number): number {
+  const aspect = width > 0 && height > 0 ? width / height : 16 / 9;
+  // Standard Pixel 1x video is ~26mm 35mm-equivalent diagonal
+  return computeHorizontalFovDeg(26, aspect >= 1 ? 16 : 9, aspect >= 1 ? 9 : 16, 1);
 }
 
 function readAscii(view: DataView, start: number, len: number): string {
@@ -130,17 +159,27 @@ export function parseJpegExifBuffer(buffer: ArrayBuffer): ExifPhotoMetadata {
         result.creationTime = parseExifDate(readAscii(view, valOff, count)) ?? result.creationTime;
       } else if (tag === 0x9004 && !result.creationTime) {
         result.creationTime = parseExifDate(readAscii(view, valOff, count));
+      } else if (tag === 0xa404) {
+        // DigitalZoomRatio (RATIONAL)
+        const dz = readRational(view, valOff, le);
+        if (Number.isFinite(dz) && dz > 0 && dz <= 30) {
+          result.digitalZoomRatio = Number(dz.toFixed(3));
+        }
       } else if (tag === 0xa405) {
         // FocalLengthIn35mmFilm (SHORT)
         const f35 = view.getUint16(valOff, le);
-        if (f35 >= 10 && f35 <= 400) {
+        if (f35 >= 10 && f35 <= 600) {
           result.focalLength35mm = f35;
-          // 35mm full-frame sensor width is 36mm -> HFOV = 2 * atan(36 / (2 * f35))
-          const hfov = (2 * Math.atan(18 / f35) * 180) / Math.PI;
-          result.hfovDeg = Number(hfov.toFixed(1));
         }
       }
     });
+
+    if (result.focalLength35mm) {
+      // Landscape 35mm baseline (will be refined with actual width/height aspect once image loads)
+      const zoom = result.digitalZoomRatio && result.digitalZoomRatio > 1 ? result.digitalZoomRatio : 1;
+      const hfov = (2 * Math.atan(18 / (result.focalLength35mm * zoom)) * 180) / Math.PI;
+      result.hfovDeg = Number(Math.max(5, Math.min(130, hfov)).toFixed(1));
+    }
   }
 
   if (!result.creationTime && fallbackDate) {

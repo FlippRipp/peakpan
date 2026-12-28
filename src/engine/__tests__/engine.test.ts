@@ -8,10 +8,18 @@ import {
   unprojectScreenToDirection,
 } from '../geo';
 import { parseIso6709, parseMp4MoovBuffer } from '../mp4Metadata';
-import { parseJpegExifBuffer } from '../exifMetadata';
+import {
+  computeHorizontalFovDeg,
+  defaultVideoHfovDeg,
+  parseJpegExifBuffer,
+} from '../exifMetadata';
 import { checkLineOfSight, computeHorizonProfile, createGranCanariaSyntheticDem } from '../dem';
 import { estimateFrameShift } from '../motionTracker';
-import { matchSkylineToHorizon, sampleHorizonElevation } from '../skylineMatcher';
+import {
+  matchMultiFrameVideoSkyline,
+  matchSkylineToHorizon,
+  sampleHorizonElevation,
+} from '../skylineMatcher';
 import { createGranCanariaDemoTrailGraph, reconstructHikeRoute } from '../trailRouter';
 import { GRAN_CANARIA_DEMO_VIEWPOINTS } from '../../demo/granCanariaDemo';
 import type { VideoCalibration } from '../../types';
@@ -285,6 +293,68 @@ describe('DEM horizon synthesis, line-of-sight, skyline matcher & trail router',
     expect(Math.abs(match.startYawDeg - trueYaw)).toBeLessThan(1.0);
     expect(Math.abs(match.basePitchDeg - truePitch)).toBeLessThan(0.5);
     expect(match.confidence).toBeGreaterThan(0.6);
+  });
+
+  it('computes accurate orientation- and digital-zoom-aware HFOV for Pixel photos & portrait videos', () => {
+    // 4:3 landscape 24mm equiv (no digital zoom)
+    const wideLandscape = computeHorizontalFovDeg(24, 8160, 6128, 1);
+    expect(wideLandscape).toBeCloseTo(71.6, 0);
+
+    // 3:4 portrait 105mm telephoto with 1.49x Pixel digital zoom
+    const telePortraitZoom = computeHorizontalFovDeg(105, 6128, 8160, 1.49);
+    expect(telePortraitZoom).toBeGreaterThan(9.0);
+    expect(telePortraitZoom).toBeLessThan(10.2);
+
+    // Portrait 9:16 video vs landscape 16:9 video
+    const portraitVid = defaultVideoHfovDeg(1080, 1920);
+    const landscapeVid = defaultVideoHfovDeg(1920, 1080);
+    expect(portraitVid).toBeGreaterThan(39);
+    expect(portraitVid).toBeLessThan(45);
+    expect(landscapeVid).toBeGreaterThan(66);
+    expect(landscapeVid).toBeLessThan(75);
+  });
+
+  it('recovers heading, pitch, and panRateScale from a multi-frame portrait pan video', () => {
+    const dem = createGranCanariaSyntheticDem();
+    const roqueNublo = { lat: 27.9685, lon: -15.6114, alt: 1813 };
+    const profile = computeHorizonProfile(dem, roqueNublo, 1.7, { stepDeg: 0.25, maxDistanceM: 32000 });
+
+    const trueStartYaw = 68;
+    const truePitch = -2.2;
+    const trueScale = 1.16;
+    const hfov = 42;
+    const aspect = 9 / 16;
+    const tanH = Math.tan(((hfov * 0.5) * Math.PI) / 180);
+    const tanV = tanH / aspect;
+    const cols = 64;
+
+    const samples = [0, 22, 46, 70, 96, 120].map((rawDeltaYaw, idx) => {
+      const skylineNormY = new Float32Array(cols);
+      const weights = new Float32Array(cols).fill(1);
+      const trueYaw = trueStartYaw + rawDeltaYaw * trueScale;
+      for (let c = 0; c < cols; c++) {
+        const nx = (c + 0.5) / cols;
+        const rx = (nx - 0.5) * 2 * tanH;
+        const relAz = (Math.atan(rx) * 180) / Math.PI;
+        const demEl = sampleHorizonElevation(profile, trueYaw + relAz);
+        const obsEl = demEl - truePitch;
+        const ry = Math.tan((obsEl * Math.PI) / 180) * Math.hypot(1, rx);
+        skylineNormY[c] = 0.5 - ry / (2 * tanV);
+      }
+      return {
+        timeSec: idx * 2,
+        deltaYawDeg: rawDeltaYaw,
+        deltaPitchDeg: 0,
+        skylineNormY,
+        weights,
+      };
+    });
+
+    const match = matchMultiFrameVideoSkyline(samples, profile, { hfovDeg: hfov, aspectRatio: aspect });
+    expect(Math.abs(match.startYawDeg - trueStartYaw)).toBeLessThan(1.5);
+    expect(Math.abs(match.basePitchDeg - truePitch)).toBeLessThan(0.8);
+    expect(Math.abs(match.panRateScale - trueScale)).toBeLessThan(0.05);
+    expect(match.confidence).toBeGreaterThan(0.65);
   });
 
   it('checks line-of-sight between Roque Nublo and Pico de las Nieves', () => {

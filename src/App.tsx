@@ -48,9 +48,18 @@ import {
   solveSinglePointCalibration,
 } from './engine/geo';
 import { extractMp4Metadata } from './engine/mp4Metadata';
-import { extractPhotoExif } from './engine/exifMetadata';
+import {
+  computeHorizontalFovDeg,
+  defaultVideoHfovDeg,
+  extractPhotoExif,
+} from './engine/exifMetadata';
 import { trackVideoPanMotion } from './engine/motionTracker';
-import { extractSkylineFromImageData, matchSkylineToHorizon } from './engine/skylineMatcher';
+import {
+  extractSkylineWithWeights,
+  matchMultiFrameVideoSkyline,
+  matchSkylineToHorizon,
+  type VideoSkylineSample,
+} from './engine/skylineMatcher';
 import {
   createGranCanariaDemoTrailGraph,
   fetchOsmTrailGraph,
@@ -140,6 +149,9 @@ export default function App() {
   const [interactionMode, setInteractionMode] = useState<InteractionMode>('view');
   const [landmarkTargetId, setLandmarkTargetId] = useState<string>('');
   const autoTrackedIdsRef = useRef<Set<string>>(new Set());
+  const autoAlignedIdsRef = useRef<Set<string>>(new Set());
+  const videoSkylinesRef = useRef<Map<string, VideoSkylineSample[]>>(new Map());
+  const [skylineSamplesVersion, setSkylineSamplesVersion] = useState<number>(0);
 
   const [demField, setDemField] = useState<ElevationField>(() => createGranCanariaSyntheticDem());
   const [demStatus, setDemStatus] = useState<'terrarium' | 'synthetic-gc' | 'loading'>('synthetic-gc');
@@ -211,8 +223,8 @@ export default function App() {
   const horizonProfile: HorizonProfile | null = useMemo(() => {
     if (!activeViewpoint) return null;
     return computeHorizonProfile(demField, activeViewpoint.location, activeViewpoint.cameraHeightM, {
-      stepDeg: 0.5,
-      maxDistanceM: 36000,
+      stepDeg: 0.25,
+      maxDistanceM: 42000,
     });
   }, [demField, activeViewpoint]);
 
@@ -353,6 +365,8 @@ export default function App() {
       if (v.imageUrl) URL.revokeObjectURL(v.imageUrl);
     });
     autoTrackedIdsRef.current.clear();
+    autoAlignedIdsRef.current.clear();
+    videoSkylinesRef.current.clear();
     setViewpoints([]);
     setActiveId('');
     setDrawerOpen(false);
@@ -443,6 +457,8 @@ export default function App() {
               loc.alt = Math.round(field.sampleElevation(loc.lat, loc.lon));
             }
 
+            const videoHfov = defaultVideoHfovDeg(dims.width, dims.height);
+
             added.push({
               id: `vp-vid-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
               name: baseName,
@@ -462,7 +478,7 @@ export default function App() {
                 startYawDeg: 0,
                 basePitchDeg: 0,
                 rollDeg: 0,
-                hfovDeg: 67,
+                hfovDeg: videoHfov,
                 panRateScale: 1,
                 // Start at 0° sweep instead of a fake panorama spin; optical tracking measures real motion automatically
                 linearSweepDeg: 0,
@@ -483,6 +499,14 @@ export default function App() {
               const field = await loadElevationField(loc.lat, loc.lon, 11, 1);
               loc.alt = Math.round(field.sampleElevation(loc.lat, loc.lon));
             }
+
+            // Compute true horizontal FOV accounting for portrait vs landscape AND Pixel digital zoom
+            const photoHfov = computeHorizontalFovDeg(
+              exif.focalLength35mm ?? 24,
+              dims.width,
+              dims.height,
+              exif.digitalZoomRatio ?? 1
+            );
 
             added.push({
               id: `vp-img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -505,7 +529,7 @@ export default function App() {
                 startYawDeg: exif.headingDeg ?? 0,
                 basePitchDeg: 0,
                 rollDeg: 0,
-                hfovDeg: exif.hfovDeg ?? 67,
+                hfovDeg: photoHfov,
                 panRateScale: 1,
                 linearSweepDeg: 0,
                 keyframes: [],
@@ -551,6 +575,8 @@ export default function App() {
       const res = await trackVideoPanMotion(activeViewpoint.videoUrl, activeViewpoint.calibration.hfovDeg, {
         onProgress: (p) => setTrackingProgress(p),
       });
+      videoSkylinesRef.current.set(activeViewpoint.id, res.sampledSkylines);
+      setSkylineSamplesVersion((v) => v + 1);
       handleUpdateCalibration(activeViewpoint.id, {
         keyframes: res.keyframes,
         linearSweepDeg: res.totalSweepDeg,
@@ -573,7 +599,7 @@ export default function App() {
   const activeVideoTracked = activeViewpoint?.motionTracked ?? false;
   const activeVideoHfov = activeViewpoint?.calibration.hfovDeg ?? 67;
 
-  // Automatically sync pan direction curve once whenever an untracked real video is opened
+  // Automatically sync pan direction curve & extract panoramic skyline samples once per real video
   useEffect(() => {
     const trackedIds = autoTrackedIdsRef.current;
     if (
@@ -605,6 +631,8 @@ export default function App() {
         if (cancelled) return;
         finished = true;
         setTrackingProgress(null);
+        videoSkylinesRef.current.set(vpId, res.sampledSkylines);
+        setSkylineSamplesVersion((v) => v + 1);
         handleUpdateCalibration(vpId, {
           keyframes: res.keyframes,
           linearSweepDeg: res.totalSweepDeg,
@@ -641,24 +669,151 @@ export default function App() {
     handleUpdateViewpoint,
   ]);
 
+  // Automatically align geotagged real photos & tracked pan videos to the Mapterhorn LiDAR DEM skyline
+  useEffect(() => {
+    if (!activeViewpoint || !horizonProfile || demStatus !== 'terrarium') return;
+    if (activeViewpoint.source === 'demo') return;
+    if (activeViewpoint.gpsSource === 'manual') return;
+    const calBy = activeViewpoint.calibration.calibratedBy;
+    if (calBy === 'manual' || calBy === 'landmarks' || calBy === 'skyline') return;
+    if (autoAlignedIdsRef.current.has(activeViewpoint.id)) return;
+
+    const vpId = activeViewpoint.id;
+    const vpAspect =
+      activeViewpoint.width > 0 && activeViewpoint.height > 0
+        ? activeViewpoint.width / activeViewpoint.height
+        : aspectRatio;
+    const priorYawDeg = calBy === 'exif-compass' ? activeViewpoint.calibration.startYawDeg : undefined;
+
+    if (activeViewpoint.source === 'video') {
+      const samples = videoSkylinesRef.current.get(vpId);
+      if (!activeViewpoint.motionTracked || !samples || samples.length === 0) return;
+
+      autoAlignedIdsRef.current.add(vpId);
+      const match = matchMultiFrameVideoSkyline(
+        samples,
+        horizonProfile,
+        { hfovDeg: activeViewpoint.calibration.hfovDeg, aspectRatio: vpAspect },
+        { priorYawDeg }
+      );
+      queueMicrotask(() => {
+        setLastSkylineResult(match);
+        handleUpdateCalibration(vpId, {
+          startYawDeg: match.startYawDeg,
+          basePitchDeg: match.basePitchDeg,
+          panRateScale: match.panRateScale,
+          calibratedBy: 'skyline',
+        });
+        setStatusMessage(
+          `Auto-aligned pan video to LiDAR skyline (${Math.round(match.confidence * 100)}% conf, ${match.meanErrorDeg.toFixed(1)}° err, ${match.panRateScale.toFixed(2)}× scale).`
+        );
+      });
+      return;
+    }
+
+    if (activeViewpoint.source === 'photo' && activeViewpoint.imageUrl) {
+      autoAlignedIdsRef.current.add(vpId);
+      let cancelled = false;
+      const img = new Image();
+      img.onload = () => {
+        if (cancelled || !img.naturalWidth || !img.naturalHeight) return;
+        const w = Math.min(360, img.naturalWidth);
+        const h = Math.max(96, Math.round((w * img.naturalHeight) / img.naturalWidth));
+        const off = document.createElement('canvas');
+        off.width = w;
+        off.height = h;
+        const ctx = off.getContext('2d', { willReadFrequently: true });
+        if (!ctx) return;
+        ctx.drawImage(img, 0, 0, w, h);
+        const imgData = ctx.getImageData(0, 0, w, h);
+        const { skylineNormY, weights } = extractSkylineWithWeights(imgData, 112);
+        const match = matchSkylineToHorizon(
+          skylineNormY,
+          horizonProfile,
+          { hfovDeg: activeViewpoint.calibration.hfovDeg, aspectRatio: vpAspect },
+          0,
+          0,
+          { weights, priorYawDeg }
+        );
+        if (cancelled) return;
+        setLastSkylineResult(match);
+        handleUpdateCalibration(vpId, {
+          startYawDeg: match.startYawDeg,
+          basePitchDeg: match.basePitchDeg,
+          calibratedBy: 'skyline',
+        });
+        setStatusMessage(
+          `Auto-aligned photo to LiDAR skyline (${Math.round(match.confidence * 100)}% confidence, ${match.meanErrorDeg.toFixed(1)}° avg ridge error).`
+        );
+      };
+      img.src = activeViewpoint.imageUrl;
+      return () => {
+        cancelled = true;
+      };
+    }
+  }, [
+    activeViewpoint,
+    horizonProfile,
+    demStatus,
+    aspectRatio,
+    skylineSamplesVersion,
+    handleUpdateCalibration,
+  ]);
+
   const handleRunAutoSkyline = useCallback(() => {
     if (!activeViewpoint || !horizonProfile) return;
-    const img = viewportRef.current?.captureFrameImageData(320);
+
+    const vpAspect =
+      activeViewpoint.width > 0 && activeViewpoint.height > 0
+        ? activeViewpoint.width / activeViewpoint.height
+        : aspectRatio;
+    const priorYawDeg =
+      activeViewpoint.calibration.calibratedBy === 'exif-compass'
+        ? activeViewpoint.calibration.startYawDeg
+        : undefined;
+
+    // For tracked real videos, use full multi-frame panoramic matching + automatic pan scale!
+    if (activeViewpoint.source === 'video') {
+      const samples = videoSkylinesRef.current.get(activeViewpoint.id);
+      if (samples && samples.length >= 2) {
+        const match = matchMultiFrameVideoSkyline(
+          samples,
+          horizonProfile,
+          { hfovDeg: activeViewpoint.calibration.hfovDeg, aspectRatio: vpAspect },
+          { priorYawDeg }
+        );
+        setLastSkylineResult(match);
+        handleUpdateCalibration(activeViewpoint.id, {
+          startYawDeg: match.startYawDeg,
+          basePitchDeg: match.basePitchDeg,
+          panRateScale: match.panRateScale,
+          calibratedBy: 'skyline',
+        });
+        setShowDemOverlay(true);
+        setStatusMessage(
+          `Aligned full video pan (${samples.length} frames · ${Math.round(match.confidence * 100)}% conf · ${match.meanErrorDeg.toFixed(2)}° err · ${match.panRateScale.toFixed(2)}× scale).`
+        );
+        return;
+      }
+    }
+
+    const img = viewportRef.current?.captureFrameImageData(360);
     if (!img) {
       setStatusMessage('Switch to Viewer or Split so the current frame is visible for skyline matching.');
       return;
     }
 
-    const skylineY = extractSkylineFromImageData(img, 96);
+    const { skylineNormY, weights } = extractSkylineWithWeights(img, 112);
     const relYaw = normalizeAngle180(currentPose.yawDeg - activeViewpoint.calibration.startYawDeg);
     const relPitch = currentPose.pitchDeg - activeViewpoint.calibration.basePitchDeg;
 
     const match = matchSkylineToHorizon(
-      skylineY,
+      skylineNormY,
       horizonProfile,
-      { hfovDeg: activeViewpoint.calibration.hfovDeg, aspectRatio },
+      { hfovDeg: activeViewpoint.calibration.hfovDeg, aspectRatio: vpAspect },
       relYaw,
-      relPitch
+      relPitch,
+      { weights, priorYawDeg }
     );
 
     setLastSkylineResult(match);
