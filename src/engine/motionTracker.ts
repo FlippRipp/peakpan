@@ -126,18 +126,26 @@ function imageDataToGray(data: Uint8ClampedArray, width: number, height: number)
 
 function seekVideo(video: HTMLVideoElement, timeSec: number): Promise<void> {
   return new Promise((resolve, reject) => {
-    const onSeeked = () => {
-      cleanup();
+    if (Math.abs(video.currentTime - timeSec) < 0.005 && video.readyState >= 2) {
       resolve();
-    };
-    const onError = () => {
-      cleanup();
-      reject(new Error('Failed to seek video frame'));
-    };
-    const cleanup = () => {
+      return;
+    }
+
+    let settled = false;
+    const finish = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
       video.removeEventListener('seeked', onSeeked);
       video.removeEventListener('error', onError);
+      if (err) reject(err);
+      else resolve();
     };
+
+    const onSeeked = () => finish();
+    const onError = () => finish(new Error('Failed to seek video frame'));
+    const timer = window.setTimeout(() => finish(), 2500);
+
     video.addEventListener('seeked', onSeeked, { once: true });
     video.addEventListener('error', onError, { once: true });
     video.currentTime = timeSec;
@@ -161,11 +169,30 @@ export async function trackVideoPanMotion(
   video.preload = 'auto';
 
   await new Promise<void>((resolve, reject) => {
-    video.addEventListener('loadedmetadata', () => resolve(), { once: true });
-    video.addEventListener('error', () => reject(new Error('Could not load video for motion tracking')), { once: true });
+    if (video.readyState >= 2) {
+      resolve();
+      return;
+    }
+    const onReady = () => {
+      cleanup();
+      resolve();
+    };
+    const onErr = () => {
+      cleanup();
+      reject(new Error('Could not load video for motion tracking'));
+    };
+    const cleanup = () => {
+      video.removeEventListener('loadeddata', onReady);
+      video.removeEventListener('canplay', onReady);
+      video.removeEventListener('error', onErr);
+    };
+    video.addEventListener('loadeddata', onReady, { once: true });
+    video.addEventListener('canplay', onReady, { once: true });
+    video.addEventListener('error', onErr, { once: true });
+    video.load();
   });
 
-  const duration = Math.max(video.duration || 1, 0.2);
+  const duration = Math.max(Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 1, 0.2);
   const aspect = video.videoWidth && video.videoHeight ? video.videoWidth / video.videoHeight : 16 / 9;
 
   const w = 200;

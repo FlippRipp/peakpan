@@ -112,6 +112,7 @@ function createHighFidelity3DStyle(exaggeration: number): maplibregl.StyleSpecif
         source: 'esri-satellite',
         paint: {
           'raster-opacity': 1,
+          'raster-fade-duration': 0,
         },
       },
       {
@@ -123,6 +124,7 @@ function createHighFidelity3DStyle(exaggeration: number): maplibregl.StyleSpecif
         },
         paint: {
           'raster-opacity': 1,
+          'raster-fade-duration': 0,
         },
       },
       {
@@ -363,23 +365,22 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
   }, []);
 
   // Update basemap layer visibility (Sat+Topo / Pure Satellite / Topo)
-  // Using layout visibility (not just raster-opacity) guarantees instant 3D terrain drape repaint
-  // and avoids downloading unused tiles on mobile data.
+  // Keep layer-satellite permanently visible underneath layer-topo so 3D terrain drape
+  // never evicts satellite tiles or flashes blank when switching Topo -> Sat+Topo.
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
 
-    const showSat = mapStyle === 'satellite' || mapStyle === 'hybrid';
     const showTopo = mapStyle === 'topo';
     const showTrails = mapStyle === 'hybrid' || mapStyle === 'topo';
 
     if (map.getLayer('layer-satellite')) {
-      map.setLayoutProperty('layer-satellite', 'visibility', showSat ? 'visible' : 'none');
-      map.setPaintProperty('layer-satellite', 'raster-opacity', showSat ? 1 : 0);
+      map.setLayoutProperty('layer-satellite', 'visibility', 'visible');
+      map.setPaintProperty('layer-satellite', 'raster-opacity', 1);
     }
     if (map.getLayer('layer-topo')) {
       map.setLayoutProperty('layer-topo', 'visibility', showTopo ? 'visible' : 'none');
-      map.setPaintProperty('layer-topo', 'raster-opacity', showTopo ? 1 : 0);
+      map.setPaintProperty('layer-topo', 'raster-opacity', 1);
     }
     if (map.getLayer('layer-hillshade')) {
       map.setLayoutProperty('layer-hillshade', 'visibility', showTopo ? 'visible' : 'none');

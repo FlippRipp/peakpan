@@ -8,10 +8,12 @@ import {
   Map as MapIcon,
   MapPin,
   Mountain,
+  Move,
   Pause,
   Play,
   Route,
   Sliders,
+  Sparkles,
   Upload,
 } from 'lucide-react';
 import type {
@@ -40,6 +42,7 @@ import {
   computeLookAngles,
   evaluateCameraPose,
   findBestTimeForAzimuth,
+  normalizeAngle180,
   normalizeAngle360,
   projectDirectionToScreen,
   solveSinglePointCalibration,
@@ -134,8 +137,9 @@ export default function App() {
 
   const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
   const [drawerTab, setDrawerTab] = useState<DrawerTab>('viewpoints');
-  const [interactionMode, setInteractionMode] = useState<InteractionMode>('scrub');
+  const [interactionMode, setInteractionMode] = useState<InteractionMode>('view');
   const [landmarkTargetId, setLandmarkTargetId] = useState<string>('');
+  const autoTrackedIdsRef = useRef<Set<string>>(new Set());
 
   const [demField, setDemField] = useState<ElevationField>(() => createGranCanariaSyntheticDem());
   const [demStatus, setDemStatus] = useState<'terrarium' | 'synthetic-gc' | 'loading'>('synthetic-gc');
@@ -348,10 +352,11 @@ export default function App() {
       if (v.videoUrl) URL.revokeObjectURL(v.videoUrl);
       if (v.imageUrl) URL.revokeObjectURL(v.imageUrl);
     });
+    autoTrackedIdsRef.current.clear();
     setViewpoints([]);
     setActiveId('');
     setDrawerOpen(false);
-    setInteractionMode('scrub');
+    setInteractionMode('view');
     setLastSkylineResult(null);
     setStatusMessage(null);
   }, [viewpoints]);
@@ -387,7 +392,7 @@ export default function App() {
       }
 
       setActiveId(target.id);
-      setInteractionMode('scrub');
+      setInteractionMode('view');
       setLastSkylineResult(null);
 
       if (openViewer && workspaceView === 'route') {
@@ -441,7 +446,7 @@ export default function App() {
             added.push({
               id: `vp-vid-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
               name: baseName,
-              subtitle: hasGps ? 'Pixel Video · GPS extracted' : 'Video Pan · set GPS in Peaks tab',
+              subtitle: hasGps ? 'Pixel Video · GPS extracted' : 'Video · set GPS in Peaks tab',
               location: loc,
               cameraHeightM: 1.7,
               source: 'video',
@@ -459,7 +464,8 @@ export default function App() {
                 rollDeg: 0,
                 hfovDeg: 67,
                 panRateScale: 1,
-                linearSweepDeg: 140,
+                // Start at 0° sweep instead of a fake panorama spin; optical tracking measures real motion automatically
+                linearSweepDeg: 0,
                 keyframes: [],
                 calibratedBy: 'default',
               },
@@ -540,7 +546,7 @@ export default function App() {
   const handleRunMotionTrack = useCallback(async () => {
     if (!activeViewpoint || activeViewpoint.source !== 'video' || !activeViewpoint.videoUrl) return;
     setTrackingProgress(0.02);
-    setStatusMessage('Tracking frame-to-frame pan motion across your Pixel video…');
+    setStatusMessage('Tracking frame-to-frame pan direction across your video…');
     try {
       const res = await trackVideoPanMotion(activeViewpoint.videoUrl, activeViewpoint.calibration.hfovDeg, {
         onProgress: (p) => setTrackingProgress(p),
@@ -552,7 +558,7 @@ export default function App() {
       });
       handleUpdateViewpoint(activeViewpoint.id, { motionTracked: true });
       setStatusMessage(
-        `Tracked ${res.keyframes.length} keyframes · detected ${res.totalSweepDeg > 0 ? '+' : ''}${res.totalSweepDeg.toFixed(1)}° pan sweep.`
+        `Synced ${res.keyframes.length} video keyframes (${res.totalSweepDeg > 0 ? '+' : ''}${res.totalSweepDeg.toFixed(1)}° pan sweep).`
       );
     } catch (err) {
       setStatusMessage(`Motion tracking failed: ${err instanceof Error ? err.message : 'Unknown error'}`);
@@ -560,6 +566,80 @@ export default function App() {
       setTrackingProgress(null);
     }
   }, [activeViewpoint, handleUpdateCalibration, handleUpdateViewpoint]);
+
+  const activeVideoId = activeViewpoint?.id ?? '';
+  const activeVideoSource = activeViewpoint?.source ?? '';
+  const activeVideoUrl = activeViewpoint?.videoUrl ?? '';
+  const activeVideoTracked = activeViewpoint?.motionTracked ?? false;
+  const activeVideoHfov = activeViewpoint?.calibration.hfovDeg ?? 67;
+
+  // Automatically sync pan direction curve once whenever an untracked real video is opened
+  useEffect(() => {
+    const trackedIds = autoTrackedIdsRef.current;
+    if (
+      !activeVideoId ||
+      activeVideoSource !== 'video' ||
+      !activeVideoUrl ||
+      activeVideoTracked ||
+      trackedIds.has(activeVideoId)
+    ) {
+      return;
+    }
+    trackedIds.add(activeVideoId);
+    const vpId = activeVideoId;
+    const url = activeVideoUrl;
+    const hfov = activeVideoHfov;
+    let cancelled = false;
+    let finished = false;
+
+    queueMicrotask(() => {
+      if (!cancelled) setTrackingProgress(0.02);
+    });
+
+    trackVideoPanMotion(url, hfov, {
+      onProgress: (p) => {
+        if (!cancelled) setTrackingProgress(p);
+      },
+    })
+      .then((res) => {
+        if (cancelled) return;
+        finished = true;
+        setTrackingProgress(null);
+        handleUpdateCalibration(vpId, {
+          keyframes: res.keyframes,
+          linearSweepDeg: res.totalSweepDeg,
+          panRateScale: 1,
+        });
+        handleUpdateViewpoint(vpId, { motionTracked: true });
+        setStatusMessage(
+          `Auto-synced video pan direction (${res.totalSweepDeg > 0 ? '+' : ''}${res.totalSweepDeg.toFixed(1)}° across ${res.keyframes.length} keyframes).`
+        );
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setTrackingProgress(null);
+          setStatusMessage(
+            `Could not auto-track video pan (${err instanceof Error ? err.message : 'unsupported codec'}). Use Align → Manual Pan Sweep.`
+          );
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      setTrackingProgress(null);
+      if (!finished) {
+        trackedIds.delete(vpId);
+      }
+    };
+  }, [
+    activeVideoId,
+    activeVideoSource,
+    activeVideoUrl,
+    activeVideoTracked,
+    activeVideoHfov,
+    handleUpdateCalibration,
+    handleUpdateViewpoint,
+  ]);
 
   const handleRunAutoSkyline = useCallback(() => {
     if (!activeViewpoint || !horizonProfile) return;
@@ -570,7 +650,7 @@ export default function App() {
     }
 
     const skylineY = extractSkylineFromImageData(img, 96);
-    const relYaw = currentPose.yawDeg - activeViewpoint.calibration.startYawDeg;
+    const relYaw = normalizeAngle180(currentPose.yawDeg - activeViewpoint.calibration.startYawDeg);
     const relPitch = currentPose.pitchDeg - activeViewpoint.calibration.basePitchDeg;
 
     const match = matchSkylineToHorizon(
@@ -637,7 +717,7 @@ export default function App() {
         targetAngles.elevationDeg
       );
       handleUpdateCalibration(activeViewpoint.id, patch);
-      setInteractionMode('scrub');
+      setInteractionMode('view');
       setShowDemOverlay(true);
       setStatusMessage(`Locked ${landmarkTargetInfo.name} (${targetAngles.azimuthDeg.toFixed(1)}°) to clicked pixel!`);
     },
@@ -1030,17 +1110,18 @@ export default function App() {
                   showViewpointPins={showViewpointPins}
                   interactionMode={interactionMode}
                   landmarkTargetName={landmarkTargetInfo?.name}
+                  trackingProgress={trackingProgress}
                   onTimeUpdate={setCurrentTime}
                   onTogglePlay={setIsPlaying}
                   onAspectChange={setAspectRatio}
                   onJumpToViewpoint={handleJumpToViewpoint}
                   onAlignDrag={handleAlignDrag}
                   onLandmarkClick={handleLandmarkClick}
-                  onCancelMode={() => setInteractionMode('scrub')}
+                  onCancelMode={() => setInteractionMode('view')}
                 />
               </div>
 
-              {/* Clean non-overlapping Playback & Telemetry Footer */}
+              {/* Clean non-overlapping Playback (video) or Static Photo Alignment Footer */}
               <div className="viewer-footer">
                 {activeViewpoint.source !== 'photo' ? (
                   <div className="player-controls-row">
@@ -1049,7 +1130,7 @@ export default function App() {
                       id="btn-play-pause"
                       className="play-btn"
                       onClick={() => setIsPlaying((p) => !p)}
-                      aria-label={isPlaying ? 'Pause pan' : 'Play pan'}
+                      aria-label={isPlaying ? 'Pause video' : 'Play video'}
                     >
                       {isPlaying ? <Pause size={15} /> : <Play size={15} />}
                     </button>
@@ -1067,11 +1148,19 @@ export default function App() {
                           setIsPlaying(false);
                           setCurrentTime(Number.parseFloat(e.target.value));
                         }}
-                        aria-label="Scrub video pan timeline"
+                        aria-label="Scrub video timeline"
                       />
                       <div className="scrubber-ticks">
                         <span>{formatTime(currentTime)}</span>
-                        <span className="hide-xs">Drag to pan · tap pin to jump</span>
+                        <span className="hide-xs">
+                          {activeViewpoint.source === 'video'
+                            ? trackingProgress !== null
+                              ? `Syncing pan direction (${Math.round(trackingProgress * 100)}%)…`
+                              : activeViewpoint.motionTracked
+                                ? 'Direction synced to video playback'
+                                : 'Tap video to play/pause'
+                            : 'Simulated mountain pan · tap to play/pause'}
+                        </span>
                         <span>{formatTime(activeViewpoint.durationSec)}</span>
                       </div>
                     </div>
@@ -1080,14 +1169,36 @@ export default function App() {
                       type="button"
                       className="speed-pill"
                       onClick={() => setSpeedIdx((i) => (i + 1) % PLAYBACK_SPEEDS.length)}
-                      title="Cycle pan playback speed"
+                      title="Cycle video playback speed"
                     >
                       {PLAYBACK_SPEEDS[speedIdx]}×
                     </button>
                   </div>
                 ) : (
-                  <div className="scrubber-ticks">
-                    <span>Still Photo · Drag directly on image to align green DEM ridges</span>
+                  <div className="photo-footer-row">
+                    <span className="photo-mode-label">Static Photo</span>
+                    <div className="photo-footer-actions">
+                      <button
+                        type="button"
+                        className="tb-chip active"
+                        onClick={handleRunAutoSkyline}
+                        title="Automatically align photo heading & pitch to DEM mountain skyline"
+                      >
+                        <Sparkles size={12} />
+                        <span>Auto-Align</span>
+                      </button>
+                      <button
+                        type="button"
+                        className={`tb-chip ${interactionMode === 'align' ? 'active' : ''}`}
+                        onClick={() =>
+                          setInteractionMode((m) => (m === 'align' ? 'view' : 'align'))
+                        }
+                        title="Drag DEM ridge lines to manually calibrate photo direction"
+                      >
+                        <Move size={12} />
+                        <span>{interactionMode === 'align' ? 'Lock' : 'Adjust'}</span>
+                      </button>
+                    </div>
                   </div>
                 )}
 
@@ -1102,7 +1213,7 @@ export default function App() {
                   </div>
                   <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
                     <span className="telemetry-badge">
-                      {demStatus === 'terrarium' ? 'Terrarium DEM' : 'Topo DEM'}
+                      {demStatus === 'terrarium' ? 'Mapterhorn LiDAR' : 'Topo DEM'}
                     </span>
                     <button
                       type="button"

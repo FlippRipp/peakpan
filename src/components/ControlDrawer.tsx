@@ -394,15 +394,19 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
               <button
                 type="button"
                 className={`action-btn ${interactionMode === 'align' ? 'primary' : ''}`}
-                onClick={() => onSetInteractionMode(interactionMode === 'align' ? 'scrub' : 'align')}
+                onClick={() => onSetInteractionMode(interactionMode === 'align' ? 'view' : 'align')}
               >
                 <Move size={15} />
-                {interactionMode === 'align' ? 'Finish Drag-to-Align' : 'Drag DEM Ridges on Video'}
+                {interactionMode === 'align'
+                  ? 'Finish Aligning (Lock View)'
+                  : activeViewpoint.source === 'photo'
+                    ? 'Drag DEM Ridges on Photo'
+                    : 'Drag DEM Ridges on Video'}
               </button>
 
               <div className="field-row" style={{ marginTop: 4 }}>
                 <label className="field-label" htmlFor="landmark-select">
-                  Or click a known peak in the video:
+                  Or click a known peak to lock direction:
                 </label>
                 <select
                   id="landmark-select"
@@ -422,20 +426,26 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
                 className={`action-btn ${interactionMode === 'landmark' ? 'primary' : ''}`}
                 disabled={landmarkOptions.length === 0}
                 onClick={() =>
-                  onSetInteractionMode(interactionMode === 'landmark' ? 'scrub' : 'landmark')
+                  onSetInteractionMode(interactionMode === 'landmark' ? 'view' : 'landmark')
                 }
               >
                 <Crosshair size={15} />
-                {interactionMode === 'landmark' ? 'Cancel Landmark Pick' : 'Click Peak on Video to Lock'}
+                {interactionMode === 'landmark' ? 'Cancel Landmark Pick' : 'Click Peak to Lock Direction'}
               </button>
             </div>
 
             <div className="section-card">
-              <h2 className="section-title">Camera Intrinsics & Sweep</h2>
+              <h2 className="section-title">
+                {activeViewpoint.source === 'photo' ? 'Photo Orientation & Lens' : 'Video Orientation & Pan Sync'}
+              </h2>
 
               <div className="field-row">
                 <div className="field-label">
-                  <span>Start Heading (North = 0°)</span>
+                  <span>
+                    {activeViewpoint.source === 'photo'
+                      ? 'Photo Heading (North = 0°)'
+                      : 'Start Heading at 0:00 (North = 0°)'}
+                  </span>
                   <span className="field-value">{cal.startYawDeg.toFixed(1)}°</span>
                 </div>
                 <input
@@ -534,49 +544,50 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
                 />
               </div>
 
-              {cal.keyframes.length < 2 ? (
-                <div className="field-row">
-                  <div className="field-label">
-                    <span>Total Pan Sweep (+ CW / − CCW)</span>
-                    <span className="field-value">{cal.linearSweepDeg.toFixed(0)}°</span>
+              {activeViewpoint.source !== 'photo' &&
+                (cal.keyframes.length < 2 ? (
+                  <div className="field-row">
+                    <div className="field-label">
+                      <span>Manual Pan Sweep (+ CW / − CCW)</span>
+                      <span className="field-value">{cal.linearSweepDeg.toFixed(0)}°</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={-360}
+                      max={360}
+                      step={2}
+                      className="range-input"
+                      value={cal.linearSweepDeg}
+                      onChange={(e) =>
+                        onUpdateCalibration(activeViewpoint.id, {
+                          linearSweepDeg: Number.parseFloat(e.target.value),
+                          calibratedBy: 'manual',
+                        })
+                      }
+                    />
                   </div>
-                  <input
-                    type="range"
-                    min={-360}
-                    max={360}
-                    step={2}
-                    className="range-input"
-                    value={cal.linearSweepDeg}
-                    onChange={(e) =>
-                      onUpdateCalibration(activeViewpoint.id, {
-                        linearSweepDeg: Number.parseFloat(e.target.value),
-                        calibratedBy: 'manual',
-                      })
-                    }
-                  />
-                </div>
-              ) : (
-                <div className="field-row">
-                  <div className="field-label">
-                    <span>Optical Track Scale</span>
-                    <span className="field-value">{cal.panRateScale.toFixed(2)}×</span>
+                ) : (
+                  <div className="field-row">
+                    <div className="field-label">
+                      <span>Optical Pan Scale</span>
+                      <span className="field-value">{cal.panRateScale.toFixed(2)}×</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.5}
+                      max={1.8}
+                      step={0.02}
+                      className="range-input"
+                      value={cal.panRateScale}
+                      onChange={(e) =>
+                        onUpdateCalibration(activeViewpoint.id, {
+                          panRateScale: Number.parseFloat(e.target.value),
+                          calibratedBy: 'manual',
+                        })
+                      }
+                    />
                   </div>
-                  <input
-                    type="range"
-                    min={0.5}
-                    max={1.8}
-                    step={0.02}
-                    className="range-input"
-                    value={cal.panRateScale}
-                    onChange={(e) =>
-                      onUpdateCalibration(activeViewpoint.id, {
-                        panRateScale: Number.parseFloat(e.target.value),
-                        calibratedBy: 'manual',
-                      })
-                    }
-                  />
-                </div>
-              )}
+                ))}
             </div>
           </>
         )}

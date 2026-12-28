@@ -78,6 +78,50 @@ describe('geodesy & 3D rectilinear camera projection', () => {
     const t = findBestTimeForAzimuth(cal, 20, 200);
     expect(t).toBeCloseTo(10, 0);
   });
+
+  it('keeps static photos fixed at their heading with zero pan sweep', () => {
+    const photoCal: VideoCalibration = {
+      startYawDeg: 214.5,
+      basePitchDeg: -2.4,
+      rollDeg: 0.5,
+      hfovDeg: 73,
+      panRateScale: 1,
+      linearSweepDeg: 0,
+      keyframes: [],
+      calibratedBy: 'exif-compass',
+    };
+    const p0 = evaluateCameraPose(photoCal, 0, 1, 4 / 3);
+    const pMid = evaluateCameraPose(photoCal, 0.5, 1, 4 / 3);
+    const pEnd = evaluateCameraPose(photoCal, 1, 1, 4 / 3);
+    expect(p0.yawDeg).toBeCloseTo(214.5, 4);
+    expect(pMid.yawDeg).toBeCloseTo(214.5, 4);
+    expect(pEnd.yawDeg).toBeCloseTo(214.5, 4);
+    expect(pMid.pitchDeg).toBeCloseTo(-2.4, 4);
+  });
+
+  it('syncs video camera direction smoothly across optically tracked keyframes', () => {
+    const videoCal: VideoCalibration = {
+      startYawDeg: 350,
+      basePitchDeg: -1,
+      rollDeg: 0,
+      hfovDeg: 67,
+      panRateScale: 1,
+      linearSweepDeg: 0,
+      keyframes: [
+        { timeSec: 0, deltaYawDeg: 0, deltaPitchDeg: 0 },
+        { timeSec: 2, deltaYawDeg: 20, deltaPitchDeg: 3 },
+        { timeSec: 4, deltaYawDeg: 50, deltaPitchDeg: -1 },
+      ],
+      calibratedBy: 'skyline',
+    };
+    const p1 = evaluateCameraPose(videoCal, 1, 4, 16 / 9);
+    expect(p1.yawDeg).toBeCloseTo(0, 3); // 350 + 10 wraps cleanly to 0°
+    expect(p1.pitchDeg).toBeCloseTo(0.5, 3);
+
+    const p3 = evaluateCameraPose(videoCal, 3, 4, 16 / 9);
+    expect(p3.yawDeg).toBeCloseTo(25, 3); // 350 + 35 = 385 -> 25°
+    expect(p3.pitchDeg).toBeCloseTo(0, 3);
+  });
 });
 
 describe('Pixel MP4 GPS & JPEG EXIF parsers', () => {

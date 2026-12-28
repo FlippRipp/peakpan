@@ -1,5 +1,5 @@
-import React, { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
-import { Camera, EyeOff, Video } from 'lucide-react';
+import React, { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
+import { Camera, EyeOff, Play, Video } from 'lucide-react';
 import type { CameraPose, HorizonProfile, ProjectedPin, Viewpoint } from '../types';
 import {
   formatDistance,
@@ -8,7 +8,7 @@ import {
   projectDirectionToScreen,
 } from '../engine/geo';
 
-export type InteractionMode = 'scrub' | 'align' | 'landmark';
+export type InteractionMode = 'view' | 'align' | 'landmark';
 
 export interface VideoPanViewportHandle {
   captureFrameImageData: (targetWidth?: number) => ImageData | null;
@@ -28,6 +28,7 @@ interface VideoPanViewportProps {
   showViewpointPins: boolean;
   interactionMode: InteractionMode;
   landmarkTargetName?: string;
+  trackingProgress: number | null;
   onTimeUpdate: (timeSec: number) => void;
   onTogglePlay: (playing: boolean) => void;
   onAspectChange: (aspect: number) => void;
@@ -91,7 +92,6 @@ function drawAtmosphericDemoFrame(
 ): void {
   const palette = THEME_PALETTES[themeName] ?? THEME_PALETTES.golden;
 
-  // Sky gradient anchored near projected 0° horizon
   const horizonCenter = projectDirectionToScreen(pose.yawDeg, 0, pose);
   const horizonY = Math.max(0, Math.min(height, horizonCenter.y * height));
 
@@ -102,7 +102,6 @@ function drawAtmosphericDemoFrame(
   ctx.fillStyle = skyGrad;
   ctx.fillRect(0, 0, width, height);
 
-  // Subtle Atlantic ocean plane below horizon
   const seaGrad = ctx.createLinearGradient(0, horizonY, 0, height);
   seaGrad.addColorStop(0, palette.skyHorizon);
   seaGrad.addColorStop(0.18, palette.ocean);
@@ -110,7 +109,6 @@ function drawAtmosphericDemoFrame(
   ctx.fillStyle = seaGrad;
   ctx.fillRect(0, horizonY - 2, width, height - horizonY + 2);
 
-  // Sun glow if near viewport
   const sunProj = projectDirectionToScreen(palette.sunAz, palette.sunEl, pose);
   if (sunProj.inFront && sunProj.x > -0.3 && sunProj.x < 1.3) {
     const sx = sunProj.x * width;
@@ -123,7 +121,6 @@ function drawAtmosphericDemoFrame(
     ctx.fillRect(0, 0, width, height);
   }
 
-  // Subtle high-altitude trade-wind clouds drifting gently over time
   ctx.save();
   for (let i = 0; i < 12; i++) {
     const cloudAz = (i * 31 + timeSec * 0.22 + 12) % 360;
@@ -146,7 +143,6 @@ function drawAtmosphericDemoFrame(
 
   if (!horizon) return;
 
-  // Draw full outer mountain skyline first, then distance bands far -> near for real topographic depth
   const drawRidgeFill = (
     samples: Array<{ azimuthDeg: number; elevationDeg: number }>,
     fillColor: string,
@@ -155,7 +151,6 @@ function drawAtmosphericDemoFrame(
     const halfSpan = pose.hfovDeg * 0.72;
     const pts: Array<{ x: number; y: number }> = [];
 
-    // Sort by relative azimuth from current camera yaw so polygon sweeps cleanly left -> right
     const visibleSamples = samples
       .map((s) => ({ ...s, rel: normalizeAngle180(s.azimuthDeg - pose.yawDeg) }))
       .filter((s) => Math.abs(s.rel) <= halfSpan)
@@ -185,7 +180,6 @@ function drawAtmosphericDemoFrame(
     ctx.fillStyle = ridgeGrad;
     ctx.fill();
 
-    // Crisp sunlit rim on ridge crest
     if (rimAlpha > 0) {
       ctx.beginPath();
       ctx.moveTo(pts[0].x, pts[0].y);
@@ -198,7 +192,6 @@ function drawAtmosphericDemoFrame(
     }
   };
 
-  // Outer silhouette (farthest horizon including Teide / distant massifs)
   const outerSamples: Array<{ azimuthDeg: number; elevationDeg: number }> = [];
   for (let i = 0; i < horizon.elevationsDeg.length; i++) {
     outerSamples.push({
@@ -208,7 +201,6 @@ function drawAtmosphericDemoFrame(
   }
   drawRidgeFill(outerSamples, palette.layers[0], 0.14);
 
-  // Layered internal mountain ridges from far to near
   for (let b = horizon.ridgeLayers.length - 1; b >= 0; b--) {
     const color = palette.layers[Math.min(palette.layers.length - 1, horizon.ridgeLayers.length - 1 - b)];
     const rim = b === 0 ? 0.2 : 0.1;
@@ -227,8 +219,7 @@ function drawDemWireframeOverlay(
 ): void {
   ctx.clearRect(0, 0, width, height);
 
-  // Draw subtle 0-degree horizon hairline when aligning or showing DEM
-  if (showDemOverlay || interactionMode !== 'scrub') {
+  if (showDemOverlay || interactionMode !== 'view') {
     const leftH = projectDirectionToScreen(pose.yawDeg - pose.hfovDeg * 0.55, 0, pose);
     const rightH = projectDirectionToScreen(pose.yawDeg + pose.hfovDeg * 0.55, 0, pose);
     if (leftH.inFront && rightH.inFront) {
@@ -244,7 +235,7 @@ function drawDemWireframeOverlay(
     }
   }
 
-  if (!horizon || (!showDemOverlay && interactionMode === 'scrub')) return;
+  if (!horizon || (!showDemOverlay && interactionMode === 'view')) return;
 
   const halfSpan = pose.hfovDeg * 0.72;
   const drawPolyline = (
@@ -278,13 +269,11 @@ function drawDemWireframeOverlay(
     ctx.stroke();
   };
 
-  // Internal ridge layers (subtle sage contours)
   for (let b = 0; b < horizon.ridgeLayers.length; b++) {
     const alpha = interactionMode === 'align' ? 0.42 - b * 0.07 : 0.24 - b * 0.04;
     drawPolyline(horizon.ridgeLayers[b], `rgba(76, 198, 170, ${Math.max(0.09, alpha)})`, 1.15);
   }
 
-  // Primary outer skyline contour
   const outer: Array<{ azimuthDeg: number; elevationDeg: number }> = [];
   for (let i = 0; i < horizon.elevationsDeg.length; i++) {
     outer.push({ azimuthDeg: i * horizon.stepDeg, elevationDeg: horizon.elevationsDeg[i] });
@@ -303,7 +292,7 @@ function drawDemWireframeOverlay(
 function declutterPeakPins(
   pins: ProjectedPin[],
   vpPins: ProjectedPin[],
-  minGapNormX = 0.145
+  minGapNormX = 0.16
 ): ProjectedPin[] {
   const activeVps = vpPins.filter((v) => v.inFrame);
   const sorted = [...pins].sort((a, b) => {
@@ -313,11 +302,11 @@ function declutterPeakPins(
 
   const kept: ProjectedPin[] = [];
   for (const pin of sorted) {
-    if (!pin.inFrame || pin.screenX < 0.06 || pin.screenX > 0.94 || pin.screenY < 0.14 || pin.screenY > 0.85) {
+    if (!pin.inFrame || pin.screenX < 0.08 || pin.screenX > 0.92 || pin.screenY < 0.14 || pin.screenY > 0.86) {
       continue;
     }
     const overlapsVp = activeVps.some(
-      (v) => Math.abs(v.screenX - pin.screenX) < 0.17 && Math.abs(v.screenY - pin.screenY) < 0.16
+      (v) => Math.abs(v.screenX - pin.screenX) < 0.25 && Math.abs(v.screenY - pin.screenY) < 0.17
     );
     if (overlapsVp) continue;
 
@@ -345,6 +334,7 @@ export const VideoPanViewport = forwardRef<VideoPanViewportHandle, VideoPanViewp
       showViewpointPins,
       interactionMode,
       landmarkTargetName,
+      trackingProgress,
       onTimeUpdate,
       onTogglePlay,
       onAspectChange,
@@ -355,20 +345,29 @@ export const VideoPanViewport = forwardRef<VideoPanViewportHandle, VideoPanViewp
     },
     ref
   ) => {
-    const stageRef = useRef<HTMLDivElement | null>(null);
+    const outerStageRef = useRef<HTMLDivElement | null>(null);
+    const mediaBoxRef = useRef<HTMLDivElement | null>(null);
     const videoRef = useRef<HTMLVideoElement | null>(null);
     const photoRef = useRef<HTMLImageElement | null>(null);
     const demoCanvasRef = useRef<HTMLCanvasElement | null>(null);
     const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
+
+    // Exact pixel rectangle of the fitted uncropped media inside the outer stage
+    const [mediaBoxSize, setMediaBoxSize] = useState<{ width: number; height: number }>({
+      width: 640,
+      height: 360,
+    });
+
     const dragStateRef = useRef<{
       active: boolean;
-      startX: number;
-      startY: number;
       lastX: number;
       lastY: number;
-      startTime: number;
-      moved: boolean;
     } | null>(null);
+
+    const isStaticPhoto = viewpoint.source === 'photo';
+    const isRealVideo = viewpoint.source === 'video';
+    const naturalAspect =
+      viewpoint.width > 0 && viewpoint.height > 0 ? viewpoint.width / viewpoint.height : 16 / 9;
 
     // Expose frame capture for DEM skyline auto-matching (supports video, photo, and demo)
     useImperativeHandle(ref, () => ({
@@ -407,27 +406,45 @@ export const VideoPanViewport = forwardRef<VideoPanViewportHandle, VideoPanViewp
       },
     }));
 
-    // Track viewport aspect ratio for exact rectilinear pinhole projection
+    // Compute exact contained media box matching natural photo/video aspect ratio (no cropping!)
+    // For synthetic demo views, fill the whole stage naturally.
     useEffect(() => {
-      const stage = stageRef.current;
+      const stage = outerStageRef.current;
       if (!stage) return;
 
-      const updateSize = () => {
+      const updateBox = () => {
         const rect = stage.getBoundingClientRect();
-        if (rect.width > 0 && rect.height > 0) {
+        if (rect.width <= 0 || rect.height <= 0) return;
+
+        if (viewpoint.source === 'demo') {
+          setMediaBoxSize({ width: rect.width, height: rect.height });
           onAspectChange(rect.width / rect.height);
+          return;
         }
+
+        const stageAspect = rect.width / rect.height;
+        let boxW: number;
+        let boxH: number;
+        if (stageAspect > naturalAspect) {
+          boxH = rect.height;
+          boxW = boxH * naturalAspect;
+        } else {
+          boxW = rect.width;
+          boxH = boxW / naturalAspect;
+        }
+        setMediaBoxSize({ width: boxW, height: boxH });
+        onAspectChange(naturalAspect);
       };
 
-      updateSize();
-      const observer = new ResizeObserver(updateSize);
+      updateBox();
+      const observer = new ResizeObserver(updateBox);
       observer.observe(stage);
       return () => observer.disconnect();
-    }, [onAspectChange]);
+    }, [viewpoint.source, naturalAspect, onAspectChange]);
 
     // Sync HTML5 <video> element playback state for uploaded Pixel MP4 videos
     useEffect(() => {
-      if (viewpoint.source !== 'video') return;
+      if (!isRealVideo) return;
       const video = videoRef.current;
       if (!video) return;
 
@@ -439,52 +456,79 @@ export const VideoPanViewport = forwardRef<VideoPanViewportHandle, VideoPanViewp
       } else {
         video.pause();
       }
-    }, [viewpoint.source, viewpoint.videoUrl, isPlaying, playbackRate, onTogglePlay]);
+    }, [isRealVideo, viewpoint.videoUrl, isPlaying, playbackRate, onTogglePlay]);
 
-    // Sync external scrub time to HTML5 <video>
+    const currentTimeRef = useRef(currentTime);
     useEffect(() => {
-      if (viewpoint.source !== 'video') return;
+      currentTimeRef.current = currentTime;
+    }, [currentTime]);
+
+    // Sync external scrubber time -> HTML5 <video>
+    useEffect(() => {
+      if (!isRealVideo) return;
       const video = videoRef.current;
-      if (!video || Number.isNaN(video.duration)) return;
-      if (Math.abs(video.currentTime - currentTime) > 0.08) {
-        video.currentTime = Math.max(0, Math.min(video.duration || viewpoint.durationSec, currentTime));
+      if (!video || !Number.isFinite(video.duration) || video.duration <= 0) return;
+      const tolerance = isPlaying ? 0.25 : 0.015;
+      if (Math.abs(video.currentTime - currentTime) > tolerance) {
+        video.currentTime = Math.max(0, Math.min(video.duration, currentTime));
       }
-    }, [viewpoint.source, viewpoint.durationSec, currentTime]);
+    }, [isRealVideo, isPlaying, viewpoint.videoUrl, currentTime]);
 
-    // Smooth requestAnimationFrame clock for playing video OR demo pan loop
+    // Tight frame-locked direction sync during video playback (prefers requestVideoFrameCallback!)
     useEffect(() => {
-      if (!isPlaying || viewpoint.source === 'photo') return;
+      if (!isPlaying || isStaticPhoto) return;
+
+      if (isRealVideo && videoRef.current) {
+        const video = videoRef.current as HTMLVideoElement & {
+          requestVideoFrameCallback?: (cb: (now: number, meta: { mediaTime: number }) => void) => number;
+          cancelVideoFrameCallback?: (id: number) => void;
+        };
+
+        if (typeof video.requestVideoFrameCallback === 'function') {
+          let rvfcId = 0;
+          const onFrame = (_now: number, meta: { mediaTime: number }) => {
+            currentTimeRef.current = meta.mediaTime;
+            onTimeUpdate(meta.mediaTime);
+            rvfcId = video.requestVideoFrameCallback!(onFrame);
+          };
+          rvfcId = video.requestVideoFrameCallback(onFrame);
+          return () => {
+            video.cancelVideoFrameCallback?.(rvfcId);
+          };
+        }
+      }
+
       let rafId = 0;
       let lastTs = performance.now();
 
       const tick = (now: number) => {
-        const dt = (now - lastTs) / 1000;
+        const dt = Math.min(0.1, (now - lastTs) / 1000);
         lastTs = now;
 
-        if (viewpoint.source === 'video') {
+        if (isRealVideo) {
           const video = videoRef.current;
           if (video && !video.paused) {
+            currentTimeRef.current = video.currentTime;
             onTimeUpdate(video.currentTime);
           }
         } else {
-          const next = currentTime + dt * playbackRate;
-          onTimeUpdate(next >= viewpoint.durationSec ? next % viewpoint.durationSec : next);
+          const next = currentTimeRef.current + dt * playbackRate;
+          const wrapped = next >= viewpoint.durationSec ? next % viewpoint.durationSec : next;
+          currentTimeRef.current = wrapped;
+          onTimeUpdate(wrapped);
         }
         rafId = requestAnimationFrame(tick);
       };
 
       rafId = requestAnimationFrame(tick);
       return () => cancelAnimationFrame(rafId);
-    }, [isPlaying, playbackRate, viewpoint.source, viewpoint.durationSec, currentTime, onTimeUpdate]);
+    }, [isPlaying, isStaticPhoto, isRealVideo, viewpoint.videoUrl, playbackRate, viewpoint.durationSec, onTimeUpdate]);
 
-    // Render atmospheric DEM demo canvas + wireframe alignment overlay whenever pose/horizon changes
+    // Render atmospheric DEM demo canvas + wireframe alignment overlay locked strictly to mediaBoxSize
     useEffect(() => {
-      const stage = stageRef.current;
-      if (!stage) return;
-      const rect = stage.getBoundingClientRect();
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
-      const w = Math.max(320, Math.round(rect.width * dpr));
-      const h = Math.max(180, Math.round(rect.height * dpr));
+      const w = Math.max(240, Math.round(mediaBoxSize.width * dpr));
+      const h = Math.max(160, Math.round(mediaBoxSize.height * dpr));
 
       if (viewpoint.source === 'demo' && demoCanvasRef.current) {
         const c = demoCanvasRef.current;
@@ -517,66 +561,58 @@ export const VideoPanViewport = forwardRef<VideoPanViewportHandle, VideoPanViewp
           drawDemWireframeOverlay(octx, w, h, pose, horizon, showDemOverlay, interactionMode);
         }
       }
-    }, [viewpoint.source, viewpoint.demoTheme, pose, horizon, currentTime, showDemOverlay, interactionMode]);
+    }, [viewpoint.source, viewpoint.demoTheme, mediaBoxSize, pose, horizon, currentTime, showDemOverlay, interactionMode]);
 
-    // Direct pointer drag to scrub video pan OR fine-tune DEM alignment OR pick landmark
+    // Clean pointer semantics:
+    // - In 'view' mode: photos are STATIC (no accidental rotation!), videos toggle play/pause on tap.
+    // - In 'align' mode: dragging moves the DEM calibration overlay to match the mountains.
+    // - In 'landmark' mode: clicking locks the chosen peak/stop to the exact pixel inside mediaBoxRef.
     const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
       if ((e.target as HTMLElement).closest('button')) return;
 
       if (interactionMode === 'landmark') {
-        const rect = stageRef.current?.getBoundingClientRect();
-        if (!rect) return;
+        const rect = mediaBoxRef.current?.getBoundingClientRect();
+        if (!rect || rect.width <= 0 || rect.height <= 0) return;
         const nx = (e.clientX - rect.left) / rect.width;
         const ny = (e.clientY - rect.top) / rect.height;
-        onLandmarkClick(nx, ny);
+        if (nx >= 0 && nx <= 1 && ny >= 0 && ny <= 1) {
+          onLandmarkClick(nx, ny);
+        }
         return;
       }
 
-      (e.currentTarget as HTMLDivElement).setPointerCapture(e.pointerId);
-      if (isPlaying && interactionMode === 'scrub') {
-        onTogglePlay(false);
+      if (interactionMode === 'align') {
+        (e.currentTarget as HTMLDivElement).setPointerCapture(e.pointerId);
+        dragStateRef.current = {
+          active: true,
+          lastX: e.clientX,
+          lastY: e.clientY,
+        };
+        return;
       }
 
-      dragStateRef.current = {
-        active: true,
-        startX: e.clientX,
-        startY: e.clientY,
-        lastX: e.clientX,
-        lastY: e.clientY,
-        startTime: currentTime,
-        moved: false,
-      };
+      // Normal 'view' mode: still images stay completely static; videos toggle play/pause cleanly on tap
+      if (!isStaticPhoto) {
+        onTogglePlay(!isPlaying);
+      }
     };
 
     const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
       const ds = dragStateRef.current;
-      if (!ds?.active) return;
+      if (!ds?.active || interactionMode !== 'align') return;
 
-      const rect = stageRef.current?.getBoundingClientRect();
-      if (!rect) return;
+      const rect = mediaBoxRef.current?.getBoundingClientRect();
+      if (!rect || rect.width <= 0 || rect.height <= 0) return;
 
       const dx = e.clientX - ds.lastX;
       const dy = e.clientY - ds.lastY;
-      if (Math.hypot(e.clientX - ds.startX, e.clientY - ds.startY) > 4) {
-        ds.moved = true;
-      }
       ds.lastX = e.clientX;
       ds.lastY = e.clientY;
 
-      if (interactionMode === 'scrub' && viewpoint.source !== 'photo') {
-        // Dragging left scrubs forward (natural panorama drag feel)
-        const totalDx = e.clientX - ds.startX;
-        const secondsPerWidth = viewpoint.durationSec * 0.85;
-        const nextT = ds.startTime - (totalDx / rect.width) * secondsPerWidth;
-        const clamped = Math.max(0, Math.min(viewpoint.durationSec, nextT));
-        onTimeUpdate(clamped);
-      } else if (interactionMode === 'align' || viewpoint.source === 'photo') {
-        // On still photos, dragging directly adjusts alignment for effortless DEM ridge lock
-        const dYawDeg = -(dx / rect.width) * pose.hfovDeg;
-        const vfovDeg = pose.hfovDeg / Math.max(pose.aspectRatio, 0.5);
-        const dPitchDeg = (dy / rect.height) * vfovDeg;
-        onAlignDrag(dYawDeg, dPitchDeg);
-      }
+      const dYawDeg = -(dx / rect.width) * pose.hfovDeg;
+      const vfovDeg = pose.hfovDeg / Math.max(pose.aspectRatio, 0.4);
+      const dPitchDeg = (dy / rect.height) * vfovDeg;
+      onAlignDrag(dYawDeg, dPitchDeg);
     };
 
     const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -585,7 +621,7 @@ export const VideoPanViewport = forwardRef<VideoPanViewportHandle, VideoPanViewp
         try {
           (e.currentTarget as HTMLDivElement).releasePointerCapture(e.pointerId);
         } catch {
-          // ignore if capture already released
+          // ignore
         }
       }
     };
@@ -594,46 +630,152 @@ export const VideoPanViewport = forwardRef<VideoPanViewportHandle, VideoPanViewp
       ? declutterPeakPins(peakPins, showViewpointPins ? viewpointPins : [])
       : [];
 
+    const stageCursorClass =
+      interactionMode === 'align'
+        ? 'mode-align'
+        : interactionMode === 'landmark'
+          ? 'mode-landmark'
+          : isStaticPhoto
+            ? 'mode-static'
+            : 'mode-video';
+
     return (
       <div
-        ref={stageRef}
-        className={`viewport-stage mode-${interactionMode}`}
+        ref={outerStageRef}
+        className={`viewport-stage ${stageCursorClass}`}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerUp}
       >
-        {viewpoint.source === 'video' && viewpoint.videoUrl ? (
-          <video
-            ref={videoRef}
-            className="viewport-media-layer"
-            src={viewpoint.videoUrl}
-            playsInline
-            muted
-            loop
-            preload="auto"
-          />
-        ) : viewpoint.source === 'photo' && viewpoint.imageUrl ? (
-          <img
-            ref={photoRef}
-            className="viewport-media-layer"
-            src={viewpoint.imageUrl}
-            alt={viewpoint.name}
-            draggable={false}
-          />
-        ) : (
-          <canvas ref={demoCanvasRef} className="viewport-media-layer" />
+        {/* Centered exact-aspect media frame so video/photo never crops and pins align 1:1 */}
+        <div
+          ref={mediaBoxRef}
+          className="media-frame"
+          style={{
+            width: `${mediaBoxSize.width}px`,
+            height: `${mediaBoxSize.height}px`,
+          }}
+        >
+          {isRealVideo && viewpoint.videoUrl ? (
+            <video
+              ref={videoRef}
+              className="viewport-media-layer"
+              src={viewpoint.videoUrl}
+              playsInline
+              muted
+              loop
+              preload="auto"
+            />
+          ) : isStaticPhoto && viewpoint.imageUrl ? (
+            <img
+              ref={photoRef}
+              className="viewport-media-layer"
+              src={viewpoint.imageUrl}
+              alt={viewpoint.name}
+              draggable={false}
+            />
+          ) : (
+            <canvas ref={demoCanvasRef} className="viewport-media-layer" />
+          )}
+
+          <canvas ref={overlayCanvasRef} className="viewport-overlay-canvas" />
+
+          {/* Subtle center play badge when a real video is paused in view mode */}
+          {isRealVideo && !isPlaying && interactionMode === 'view' && trackingProgress === null && (
+            <button
+              type="button"
+              className="video-center-play"
+              aria-label="Play video"
+              onClick={(e) => {
+                e.stopPropagation();
+                onTogglePlay(true);
+              }}
+            >
+              <Play size={26} />
+            </button>
+          )}
+
+          {/* Projected 3D Pins Layer (positioned in exact media frame coordinates!) */}
+          <div className="pins-layer">
+            {visiblePeaks.map((pin) => (
+              <div
+                key={pin.id}
+                className={`peak-pin ${pin.visible ? '' : 'occluded'}`}
+                style={{
+                  left: `${pin.screenX * 100}%`,
+                  top: `${pin.screenY * 100}%`,
+                }}
+              >
+                <div className="peak-pin-label">
+                  <span className="peak-pin-name">{pin.label}</span>
+                  <span className="peak-pin-alt">{Math.round(pin.altitudeM)} m</span>
+                </div>
+                <div className="peak-pin-stem" />
+                <div className="peak-pin-tick" />
+              </div>
+            ))}
+
+            {showViewpointPins &&
+              viewpointPins
+                .filter((p) => p.inFrame)
+                .map((pin) => (
+                  <button
+                    key={pin.id}
+                    type="button"
+                    className={`vp-pin ${pin.visible ? '' : 'occluded'}`}
+                    style={{
+                      left: `${pin.screenX * 100}%`,
+                      top: `${pin.screenY * 100}%`,
+                    }}
+                    onClick={() => pin.targetViewpointId && onJumpToViewpoint(pin.targetViewpointId)}
+                    title={`Jump to ${pin.label} (${formatDistance(pin.distanceM)}, ${formatElevationDelta(pin.elevationDeltaM)})`}
+                  >
+                    <div className="vp-pin-card">
+                      <span className="vp-pin-icon">
+                        {!pin.visible ? (
+                          <EyeOff size={14} />
+                        ) : pin.subtitle?.toLowerCase().includes('photo') ? (
+                          <Camera size={14} />
+                        ) : (
+                          <Video size={14} />
+                        )}
+                      </span>
+                      <span className="vp-pin-meta">
+                        <span className="vp-pin-name">
+                          {pin.stopNumber ? `#${pin.stopNumber} · ` : ''}
+                          {pin.label}
+                        </span>
+                        <span className="vp-pin-stats">
+                          <span>{formatDistance(pin.distanceM)}</span>
+                          <span>·</span>
+                          <span>{formatElevationDelta(pin.elevationDeltaM)}</span>
+                          {!pin.visible && <span>· behind ridge</span>}
+                        </span>
+                      </span>
+                    </div>
+                    <div className="vp-pin-stem" />
+                    <div className="vp-pin-dot" />
+                  </button>
+                ))}
+          </div>
+        </div>
+
+        {/* Auto-tracking video direction progress pill */}
+        {trackingProgress !== null && (
+          <div className="mode-banner" role="status">
+            <span>Syncing video pan direction ({Math.round(trackingProgress * 100)}%)…</span>
+          </div>
         )}
 
-        <canvas ref={overlayCanvasRef} className="viewport-overlay-canvas" />
-
-        {interactionMode !== 'scrub' && (
+        {/* Explicit calibration banner ONLY when user enters Align or Landmark-Pick mode */}
+        {trackingProgress === null && interactionMode !== 'view' && (
           <div className="mode-banner" role="status">
             {interactionMode === 'align' ? (
-              <span>Drag directly on the view to match the green DEM ridge lines to the mountains</span>
+              <span>Drag to align the green DEM ridges to the mountains</span>
             ) : (
               <span>
-                Click on <strong>{landmarkTargetName ?? 'the landmark'}</strong> to snap alignment
+                Tap on <strong>{landmarkTargetName ?? 'the peak'}</strong> to lock direction
               </span>
             )}
             <button type="button" className="mode-banner-cancel" onClick={onCancelMode}>
@@ -641,70 +783,6 @@ export const VideoPanViewport = forwardRef<VideoPanViewportHandle, VideoPanViewp
             </button>
           </div>
         )}
-
-        {/* Projected 3D Pins Layer */}
-        <div className="pins-layer">
-          {visiblePeaks.map((pin) => (
-            <div
-              key={pin.id}
-              className={`peak-pin ${pin.visible ? '' : 'occluded'}`}
-              style={{
-                left: `${pin.screenX * 100}%`,
-                top: `${pin.screenY * 100}%`,
-              }}
-            >
-              <div className="peak-pin-label">
-                <span className="peak-pin-name">{pin.label}</span>
-                <span className="peak-pin-alt">{Math.round(pin.altitudeM)} m</span>
-              </div>
-              <div className="peak-pin-stem" />
-              <div className="peak-pin-tick" />
-            </div>
-          ))}
-
-          {showViewpointPins &&
-            viewpointPins
-              .filter((p) => p.inFrame)
-              .map((pin) => (
-                <button
-                  key={pin.id}
-                  type="button"
-                  className={`vp-pin ${pin.visible ? '' : 'occluded'}`}
-                  style={{
-                    left: `${pin.screenX * 100}%`,
-                    top: `${pin.screenY * 100}%`,
-                  }}
-                  onClick={() => pin.targetViewpointId && onJumpToViewpoint(pin.targetViewpointId)}
-                  title={`Jump to ${pin.label} (${formatDistance(pin.distanceM)}, ${formatElevationDelta(pin.elevationDeltaM)})`}
-                >
-                  <div className="vp-pin-card">
-                    <span className="vp-pin-icon">
-                      {!pin.visible ? (
-                        <EyeOff size={14} />
-                      ) : pin.subtitle?.toLowerCase().includes('photo') ? (
-                        <Camera size={14} />
-                      ) : (
-                        <Video size={14} />
-                      )}
-                    </span>
-                    <span className="vp-pin-meta">
-                      <span className="vp-pin-name">
-                        {pin.stopNumber ? `#${pin.stopNumber} · ` : ''}
-                        {pin.label}
-                      </span>
-                      <span className="vp-pin-stats">
-                        <span>{formatDistance(pin.distanceM)}</span>
-                        <span>·</span>
-                        <span>{formatElevationDelta(pin.elevationDeltaM)}</span>
-                        {!pin.visible && <span>· behind ridge</span>}
-                      </span>
-                    </span>
-                  </div>
-                  <div className="vp-pin-stem" />
-                  <div className="vp-pin-dot" />
-                </button>
-              ))}
-        </div>
       </div>
     );
   }

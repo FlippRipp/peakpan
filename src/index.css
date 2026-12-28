@@ -794,18 +794,21 @@ select {
   flex: 1;
   min-width: 0;
   height: 100%;
-  background: #0d1117;
+  background: #0a0e14;
   overflow: hidden;
   user-select: none;
   touch-action: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
 
-.viewport-stage.mode-scrub {
-  cursor: grab;
+.viewport-stage.mode-static {
+  cursor: default;
 }
 
-.viewport-stage.mode-scrub:active {
-  cursor: grabbing;
+.viewport-stage.mode-video {
+  cursor: pointer;
 }
 
 .viewport-stage.mode-align {
@@ -816,13 +819,67 @@ select {
   cursor: crosshair;
 }
 
+.media-frame {
+  position: relative;
+  overflow: hidden;
+  flex-shrink: 0;
+  background: #0d1117;
+  box-shadow: 0 0 0 1px hsla(38, 22%, 85%, 0.08);
+}
+
 .viewport-media-layer {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
-  object-fit: cover;
+  object-fit: fill;
   display: block;
+}
+
+.video-center-play {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 16;
+  width: 58px;
+  height: 58px;
+  border-radius: 50%;
+  border: 1.5px solid hsla(38, 30%, 95%, 0.45);
+  background: hsla(220, 18%, 9%, 0.72);
+  backdrop-filter: blur(8px);
+  color: #fff;
+  display: grid;
+  place-items: center;
+  padding-left: 3px;
+  cursor: pointer;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
+  transition: transform 140ms ease, background 140ms ease;
+}
+
+.video-center-play:hover {
+  transform: translate(-50%, -50%) scale(1.07);
+  background: var(--accent-terracotta);
+  border-color: transparent;
+}
+
+.photo-footer-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.photo-mode-label {
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.photo-footer-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .viewport-overlay-canvas {
