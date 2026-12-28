@@ -1,0 +1,6 @@
+{
+  "projects": {
+    "default": "peakpan-app-7429",
+    "production": "peakpan-app-7429"
+  }
+}

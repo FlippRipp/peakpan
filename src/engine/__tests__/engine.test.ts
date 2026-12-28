@@ -1,0 +1,405 @@
+import { describe, expect, it } from 'vitest';
+import {
+  computeLookAngles,
+  evaluateCameraPose,
+  findBestTimeForAzimuth,
+  projectDirectionToScreen,
+  solveSinglePointCalibration,
+  unprojectScreenToDirection,
+} from '../geo';
+import { parseIso6709, parseMp4MoovBuffer } from '../mp4Metadata';
+import {
+  computeHorizontalFovDeg,
+  defaultVideoHfovDeg,
+  parseJpegExifBuffer,
+} from '../exifMetadata';
+import { checkLineOfSight, computeHorizonProfile, createGranCanariaSyntheticDem } from '../dem';
+import { estimateFrameShift } from '../motionTracker';
+import {
+  matchMultiFrameVideoSkyline,
+  matchSkylineToHorizon,
+  sampleHorizonElevation,
+} from '../skylineMatcher';
+import { createGranCanariaDemoTrailGraph, reconstructHikeRoute } from '../trailRouter';
+import { GRAN_CANARIA_DEMO_VIEWPOINTS } from '../../demo/granCanariaDemo';
+import type { VideoCalibration } from '../../types';
+
+describe('geodesy & 3D rectilinear camera projection', () => {
+  it('computes accurate bearing and distance from Roque Nublo to Pico de las Nieves', () => {
+    const roqueNublo = { lat: 27.9685, lon: -15.6114, alt: 1813 };
+    const picoNieves = { lat: 27.9619, lon: -15.5718, alt: 1949 };
+
+    const angles = computeLookAngles(roqueNublo, picoNieves);
+    expect(angles.horizontalDistanceM).toBeGreaterThan(3800);
+    expect(angles.horizontalDistanceM).toBeLessThan(4100);
+    expect(angles.azimuthDeg).toBeGreaterThan(95);
+    expect(angles.azimuthDeg).toBeLessThan(106);
+    expect(angles.elevationDeg).toBeGreaterThan(1.5);
+    expect(angles.elevationDeg).toBeLessThan(2.5);
+  });
+
+  it('round-trips projectDirectionToScreen and unprojectScreenToDirection accurately', () => {
+    const pose = {
+      yawDeg: 112.5,
+      pitchDeg: -3.2,
+      rollDeg: 1.8,
+      hfovDeg: 67,
+      aspectRatio: 16 / 9,
+    };
+    const proj = projectDirectionToScreen(128.4, 4.1, pose);
+    expect(proj.inFront).toBe(true);
+    expect(proj.inFrame).toBe(true);
+
+    const inv = unprojectScreenToDirection(proj.x, proj.y, pose);
+    expect(inv.azimuthDeg).toBeCloseTo(128.4, 3);
+    expect(inv.elevationDeg).toBeCloseTo(4.1, 3);
+  });
+
+  it('solves single-point landmark calibration so clicked pixel snaps to target peak', () => {
+    const cal: VideoCalibration = {
+      startYawDeg: 90,
+      basePitchDeg: 0,
+      rollDeg: 0,
+      hfovDeg: 67,
+      panRateScale: 1,
+      linearSweepDeg: 100,
+      keyframes: [],
+      calibratedBy: 'default',
+    };
+    const pose = evaluateCameraPose(cal, 5, 10, 16 / 9);
+    const patch = solveSinglePointCalibration(cal, pose, 0.5, 0.5, 152.5, 3.0);
+    expect(patch.startYawDeg).toBeCloseTo(102.5, 2);
+    expect(patch.basePitchDeg).toBeCloseTo(3.0, 2);
+  });
+
+  it('finds best timestamp looking toward a target azimuth', () => {
+    const cal: VideoCalibration = {
+      startYawDeg: 100,
+      basePitchDeg: 0,
+      rollDeg: 0,
+      hfovDeg: 67,
+      panRateScale: 1,
+      linearSweepDeg: 200,
+      keyframes: [],
+      calibratedBy: 'default',
+    };
+    const t = findBestTimeForAzimuth(cal, 20, 200);
+    expect(t).toBeCloseTo(10, 0);
+  });
+
+  it('keeps static photos fixed at their heading with zero pan sweep', () => {
+    const photoCal: VideoCalibration = {
+      startYawDeg: 214.5,
+      basePitchDeg: -2.4,
+      rollDeg: 0.5,
+      hfovDeg: 73,
+      panRateScale: 1,
+      linearSweepDeg: 0,
+      keyframes: [],
+      calibratedBy: 'exif-compass',
+    };
+    const p0 = evaluateCameraPose(photoCal, 0, 1, 4 / 3);
+    const pMid = evaluateCameraPose(photoCal, 0.5, 1, 4 / 3);
+    const pEnd = evaluateCameraPose(photoCal, 1, 1, 4 / 3);
+    expect(p0.yawDeg).toBeCloseTo(214.5, 4);
+    expect(pMid.yawDeg).toBeCloseTo(214.5, 4);
+    expect(pEnd.yawDeg).toBeCloseTo(214.5, 4);
+    expect(pMid.pitchDeg).toBeCloseTo(-2.4, 4);
+  });
+
+  it('syncs video camera direction smoothly across optically tracked keyframes', () => {
+    const videoCal: VideoCalibration = {
+      startYawDeg: 350,
+      basePitchDeg: -1,
+      rollDeg: 0,
+      hfovDeg: 67,
+      panRateScale: 1,
+      linearSweepDeg: 0,
+      keyframes: [
+        { timeSec: 0, deltaYawDeg: 0, deltaPitchDeg: 0 },
+        { timeSec: 2, deltaYawDeg: 20, deltaPitchDeg: 3 },
+        { timeSec: 4, deltaYawDeg: 50, deltaPitchDeg: -1 },
+      ],
+      calibratedBy: 'skyline',
+    };
+    const p1 = evaluateCameraPose(videoCal, 1, 4, 16 / 9);
+    expect(p1.yawDeg).toBeCloseTo(0, 3); // 350 + 10 wraps cleanly to 0°
+    expect(p1.pitchDeg).toBeCloseTo(0.5, 3);
+
+    const p3 = evaluateCameraPose(videoCal, 3, 4, 16 / 9);
+    expect(p3.yawDeg).toBeCloseTo(25, 3); // 350 + 35 = 385 -> 25°
+    expect(p3.pitchDeg).toBeCloseTo(0, 3);
+  });
+});
+
+describe('Pixel MP4 GPS & JPEG EXIF parsers', () => {
+  it('parses ISO 6709 GPS coordinates with and without altitude', () => {
+    const withAlt = parseIso6709('+27.9685-015.6114+1813.5/');
+    expect(withAlt).toEqual({ lat: 27.9685, lon: -15.6114, alt: 1813.5 });
+
+    const noAlt = parseIso6709('+27.9619-015.5718/');
+    expect(noAlt).toEqual({ lat: 27.9619, lon: -15.5718, alt: 0 });
+  });
+
+  it('extracts ©xyz GPS atom from a synthetic QuickTime/Pixel moov box', () => {
+    const coordStr = '+27.9685-015.6114+1813.0/';
+    const strBytes = new TextEncoder().encode(coordStr);
+    const xyzSize = 8 + 4 + strBytes.length;
+    const udtaSize = 8 + xyzSize;
+    const moovSize = 8 + udtaSize;
+
+    const buf = new ArrayBuffer(moovSize);
+    const view = new DataView(buf);
+    const u8 = new Uint8Array(buf);
+
+    const writeTag = (off: number, tag: string) => {
+      for (let i = 0; i < 4; i++) u8[off + i] = tag.charCodeAt(i);
+    };
+
+    view.setUint32(0, moovSize);
+    writeTag(4, 'moov');
+    view.setUint32(8, udtaSize);
+    writeTag(12, 'udta');
+    view.setUint32(16, xyzSize);
+    u8[20] = 0xa9;
+    u8[21] = 'x'.charCodeAt(0);
+    u8[22] = 'y'.charCodeAt(0);
+    u8[23] = 'z'.charCodeAt(0);
+    view.setUint16(24, strBytes.length);
+    view.setUint16(26, 0x15c7);
+    u8.set(strBytes, 28);
+
+    const meta = parseMp4MoovBuffer(buf);
+    expect(meta.location).toEqual({ lat: 27.9685, lon: -15.6114, alt: 1813 });
+  });
+
+  it('extracts GPS, altitude, compass direction, timestamp, and 35mm FOV from synthetic JPEG EXIF', () => {
+    // Construct a minimal little-endian JPEG with APP1 Exif header + IFD0 + ExifIFD + GPSIFD
+    const buf = new ArrayBuffer(512);
+    const view = new DataView(buf);
+    const u8 = new Uint8Array(buf);
+
+    // JPEG SOI + APP1
+    view.setUint16(0, 0xffd8);
+    view.setUint16(2, 0xffe1);
+    view.setUint16(4, 480);
+    u8.set([0x45, 0x78, 0x69, 0x66, 0x00, 0x00], 6); // "Exif\0\0"
+
+    const tiff = 12;
+    view.setUint16(tiff, 0x4949); // little-endian "II"
+    view.setUint16(tiff + 2, 42, true);
+    view.setUint32(tiff + 4, 8, true); // IFD0 at offset 8
+
+    // IFD0: 2 entries (ExifIFD pointer @ 60, GPSIFD pointer @ 120)
+    const ifd0 = tiff + 8;
+    view.setUint16(ifd0, 2, true);
+    // Entry 0: ExifIFD (0x8769)
+    view.setUint16(ifd0 + 2, 0x8769, true);
+    view.setUint16(ifd0 + 4, 4, true);
+    view.setUint32(ifd0 + 6, 1, true);
+    view.setUint32(ifd0 + 10, 60, true);
+    // Entry 1: GPSIFD (0x8825)
+    view.setUint16(ifd0 + 14, 0x8825, true);
+    view.setUint16(ifd0 + 16, 4, true);
+    view.setUint32(ifd0 + 18, 1, true);
+    view.setUint32(ifd0 + 22, 120, true);
+
+    // ExifIFD at tiff + 60: DateTimeOriginal (0x9003) + FocalLengthIn35mmFilm (0xa405 = 24mm)
+    const exifIfd = tiff + 60;
+    view.setUint16(exifIfd, 2, true);
+    view.setUint16(exifIfd + 2, 0x9003, true);
+    view.setUint16(exifIfd + 4, 2, true);
+    view.setUint32(exifIfd + 6, 20, true);
+    view.setUint32(exifIfd + 10, 260, true); // string at tiff + 260
+    const dtBytes = new TextEncoder().encode('2026:12:27 11:30:00\0');
+    u8.set(dtBytes, tiff + 260);
+
+    view.setUint16(exifIfd + 14, 0xa405, true);
+    view.setUint16(exifIfd + 16, 3, true);
+    view.setUint32(exifIfd + 18, 1, true);
+    view.setUint16(exifIfd + 22, 24, true);
+
+    // GPSIFD at tiff + 120: LatRef='N', Lat=27°58'06", LonRef='W', Lon=15°36'41", Alt=1813m, ImgDir=105.5°
+    const gpsIfd = tiff + 120;
+    view.setUint16(gpsIfd, 6, true);
+    let e = gpsIfd + 2;
+    const writeEntry = (tag: number, type: number, count: number, valOrOff: number) => {
+      view.setUint16(e, tag, true);
+      view.setUint16(e + 2, type, true);
+      view.setUint32(e + 4, count, true);
+      view.setUint32(e + 8, valOrOff, true);
+      e += 12;
+    };
+    const writeRat = (relOff: number, num: number, den: number) => {
+      view.setUint32(tiff + relOff, num, true);
+      view.setUint32(tiff + relOff + 4, den, true);
+    };
+
+    writeEntry(0x0001, 2, 2, 0x004e); // 'N\0'
+    writeEntry(0x0002, 5, 3, 300); // lat rationals
+    writeEntry(0x0003, 2, 2, 0x0057); // 'W\0'
+    writeEntry(0x0004, 5, 3, 324); // lon rationals
+    writeEntry(0x0006, 5, 1, 348); // alt rational
+    writeEntry(0x0011, 5, 1, 356); // GPSImgDirection rational
+
+    writeRat(300, 27, 1);
+    writeRat(308, 58, 1);
+    writeRat(316, 66, 10); // 6.6" -> ~27.9685
+    writeRat(324, 15, 1);
+    writeRat(332, 36, 1);
+    writeRat(340, 410, 10); // 41.0" -> ~-15.6114
+    writeRat(348, 1813, 1);
+    writeRat(356, 1055, 10);
+
+    const parsed = parseJpegExifBuffer(buf);
+    expect(parsed.location).toBeDefined();
+    expect(parsed.location!.lat).toBeCloseTo(27.9685, 3);
+    expect(parsed.location!.lon).toBeCloseTo(-15.6114, 3);
+    expect(parsed.location!.alt).toBeCloseTo(1813, 1);
+    expect(parsed.headingDeg).toBeCloseTo(105.5, 1);
+    expect(parsed.focalLength35mm).toBe(24);
+    expect(parsed.hfovDeg).toBeCloseTo(73.7, 0);
+    expect(parsed.creationTime).toBe('2026-12-27T11:30:00.000Z');
+  });
+});
+
+describe('DEM horizon synthesis, line-of-sight, skyline matcher & trail router', () => {
+  it('computes 360° horizon and recovers true camera heading from a synthetic skyline', () => {
+    const dem = createGranCanariaSyntheticDem();
+    const roqueNublo = { lat: 27.9685, lon: -15.6114, alt: 1813 };
+    const profile = computeHorizonProfile(dem, roqueNublo, 1.7, { stepDeg: 0.5, maxDistanceM: 32000 });
+    expect(profile.elevationsDeg.length).toBe(720);
+
+    const trueYaw = 104;
+    const truePitch = -1.5;
+    const hfov = 67;
+    const aspect = 16 / 9;
+    const cols = 72;
+    const tanH = Math.tan(((hfov * 0.5) * Math.PI) / 180);
+    const tanV = tanH / aspect;
+
+    const skylineNormY = new Float32Array(cols);
+    for (let c = 0; c < cols; c++) {
+      const nx = (c + 0.5) / cols;
+      const rx = (nx - 0.5) * 2 * tanH;
+      const relAz = (Math.atan(rx) * 180) / Math.PI;
+      const demEl = sampleHorizonElevation(profile, trueYaw + relAz);
+      const obsEl = demEl - truePitch;
+      const ry = Math.tan((obsEl * Math.PI) / 180) * Math.hypot(1, rx);
+      skylineNormY[c] = 0.5 - ry / (2 * tanV);
+    }
+
+    const match = matchSkylineToHorizon(skylineNormY, profile, { hfovDeg: hfov, aspectRatio: aspect });
+    expect(Math.abs(match.startYawDeg - trueYaw)).toBeLessThan(1.0);
+    expect(Math.abs(match.basePitchDeg - truePitch)).toBeLessThan(0.5);
+    expect(match.confidence).toBeGreaterThan(0.6);
+  });
+
+  it('computes accurate orientation- and digital-zoom-aware HFOV for Pixel photos & portrait videos', () => {
+    // 4:3 landscape 24mm equiv (no digital zoom)
+    const wideLandscape = computeHorizontalFovDeg(24, 8160, 6128, 1);
+    expect(wideLandscape).toBeCloseTo(71.6, 0);
+
+    // 3:4 portrait 105mm telephoto with 1.49x Pixel digital zoom
+    const telePortraitZoom = computeHorizontalFovDeg(105, 6128, 8160, 1.49);
+    expect(telePortraitZoom).toBeGreaterThan(9.0);
+    expect(telePortraitZoom).toBeLessThan(10.2);
+
+    // Portrait 9:16 video vs landscape 16:9 video
+    const portraitVid = defaultVideoHfovDeg(1080, 1920);
+    const landscapeVid = defaultVideoHfovDeg(1920, 1080);
+    expect(portraitVid).toBeGreaterThan(39);
+    expect(portraitVid).toBeLessThan(45);
+    expect(landscapeVid).toBeGreaterThan(66);
+    expect(landscapeVid).toBeLessThan(75);
+  });
+
+  it('recovers heading, pitch, and panRateScale from a multi-frame portrait pan video', () => {
+    const dem = createGranCanariaSyntheticDem();
+    const roqueNublo = { lat: 27.9685, lon: -15.6114, alt: 1813 };
+    const profile = computeHorizonProfile(dem, roqueNublo, 1.7, { stepDeg: 0.25, maxDistanceM: 32000 });
+
+    const trueStartYaw = 68;
+    const truePitch = -2.2;
+    const trueScale = 1.16;
+    const hfov = 42;
+    const aspect = 9 / 16;
+    const tanH = Math.tan(((hfov * 0.5) * Math.PI) / 180);
+    const tanV = tanH / aspect;
+    const cols = 64;
+
+    const samples = [0, 22, 46, 70, 96, 120].map((rawDeltaYaw, idx) => {
+      const skylineNormY = new Float32Array(cols);
+      const weights = new Float32Array(cols).fill(1);
+      const trueYaw = trueStartYaw + rawDeltaYaw * trueScale;
+      for (let c = 0; c < cols; c++) {
+        const nx = (c + 0.5) / cols;
+        const rx = (nx - 0.5) * 2 * tanH;
+        const relAz = (Math.atan(rx) * 180) / Math.PI;
+        const demEl = sampleHorizonElevation(profile, trueYaw + relAz);
+        const obsEl = demEl - truePitch;
+        const ry = Math.tan((obsEl * Math.PI) / 180) * Math.hypot(1, rx);
+        skylineNormY[c] = 0.5 - ry / (2 * tanV);
+      }
+      return {
+        timeSec: idx * 2,
+        deltaYawDeg: rawDeltaYaw,
+        deltaPitchDeg: 0,
+        skylineNormY,
+        weights,
+      };
+    });
+
+    const match = matchMultiFrameVideoSkyline(samples, profile, { hfovDeg: hfov, aspectRatio: aspect });
+    expect(Math.abs(match.startYawDeg - trueStartYaw)).toBeLessThan(1.5);
+    expect(Math.abs(match.basePitchDeg - truePitch)).toBeLessThan(0.8);
+    expect(Math.abs(match.panRateScale - trueScale)).toBeLessThan(0.05);
+    expect(match.confidence).toBeGreaterThan(0.65);
+  });
+
+  it('checks line-of-sight between Roque Nublo and Pico de las Nieves', () => {
+    const dem = createGranCanariaSyntheticDem();
+    const roqueNublo = { lat: 27.9685, lon: -15.6114, alt: 1813 };
+    const picoNieves = { lat: 27.9619, lon: -15.5718, alt: 1949 };
+    const los = checkLineOfSight(dem, roqueNublo, 1.7, picoNieves);
+    expect(los.visible).toBe(true);
+  });
+
+  it('reconstructs walked Gran Canaria hiking route via A* and computes distance & total vertical traversed', () => {
+    const dem = createGranCanariaSyntheticDem();
+    const graph = createGranCanariaDemoTrailGraph();
+    const route = reconstructHikeRoute(GRAN_CANARIA_DEMO_VIEWPOINTS, graph, dem, { snapToTrails: true });
+
+    expect(route.orderedViewpointIds).toHaveLength(4);
+    expect(route.legs).toHaveLength(3);
+    expect(route.stats.matchedTrailLegs).toBe(3);
+    expect(route.stats.totalDistanceM).toBeGreaterThan(12000);
+    expect(route.stats.ascentM).toBeGreaterThan(400);
+    expect(route.stats.descentM).toBeGreaterThan(400);
+    expect(route.stats.totalVerticalM).toBe(route.stats.ascentM + route.stats.descentM);
+    expect(route.stats.stopMarkers).toHaveLength(4);
+  });
+
+  it('tracks synthetic horizontal pan shift in grayscale frames', () => {
+    const w = 160;
+    const h = 90;
+    const prev = new Float32Array(w * h);
+    const curr = new Float32Array(w * h);
+    const shiftPx = 9;
+
+    const pattern = (x: number, y: number) =>
+      Math.sin(x * 0.17 + y * 0.09) * 60 + Math.cos(x * 0.31 - y * 0.14) * 40 + 120;
+
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        prev[y * w + x] = pattern(x, y);
+        curr[y * w + x] = pattern(x + shiftPx, y);
+      }
+    }
+
+    const est = estimateFrameShift(prev, curr, w, h, 24, 6);
+    expect(est.dx).toBeCloseTo(shiftPx, 0);
+    expect(Math.abs(est.dy)).toBeLessThanOrEqual(1);
+    expect(est.score).toBeGreaterThan(0.95);
+  });
+});
