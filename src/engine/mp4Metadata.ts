@@ -158,6 +158,16 @@ export function parseMp4MoovBuffer(buffer: ArrayBuffer): Mp4VideoMetadata {
             const clean = itemText.replace(/^data/, '').trim();
             if (clean.length > 2) result.cameraModel = clean;
           }
+          if (keyName.toLowerCase().includes('creationdate')) {
+            const dateMatch = itemText.match(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})/);
+            if (dateMatch) {
+              const normalized = dateMatch[0].replace(/([+-]\d{2})(\d{2})$/, '$1:$2');
+              const parsed = new Date(normalized);
+              if (!Number.isNaN(parsed.getTime())) {
+                result.creationTime = parsed.toISOString();
+              }
+            }
+          }
           pos += itemSize;
         }
       } else if (type === 'loci' && payloadEnd - payloadStart >= 24) {

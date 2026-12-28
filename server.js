@@ -56,6 +56,16 @@ function extractDateFromFile(filename, mtimeMs) {
   return new Date(mtimeMs).toISOString().slice(0, 10);
 }
 
+function extractSortTimeKey(filename, mtimeMs) {
+  const m = filename.match(/(?:^|[^0-9])(20\d{2})(\d{2})(\d{2})[_-](\d{2})(\d{2})(\d{2})(\d{1,3})?/);
+  if (m) {
+    const ms = (m[7] ?? '000').padEnd(3, '0').slice(0, 3);
+    const parsed = Date.parse(`${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}.${ms}Z`);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return mtimeMs;
+}
+
 async function resolveLocalMediaDir() {
   if (IS_CLOUD_RUN) return null;
 
@@ -149,7 +159,12 @@ async function scanLocalMedia(mediaDir) {
     .sort((a, b) => b[0].localeCompare(a[0]))
     .slice(0, 30)
     .map(([date, files]) => {
-      files.sort((a, b) => a.displayName.localeCompare(b.displayName));
+      files.sort((a, b) => {
+        const ta = extractSortTimeKey(a.displayName, a.mtimeMs);
+        const tb = extractSortTimeKey(b.displayName, b.mtimeMs);
+        if (ta !== tb) return ta - tb;
+        return a.displayName.localeCompare(b.displayName);
+      });
       const trimmed = files.slice(0, 250);
       let photos = 0;
       let videos = 0;

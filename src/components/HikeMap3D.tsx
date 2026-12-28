@@ -491,7 +491,8 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
     }
   }, [hoveredSample, mapReady]);
 
-  // Render numbered clickable HTML markers for every photo/video stop along the route
+  // Render compact numbered clickable HTML markers in chronological order.
+  // Co-located stops (< 35m apart) fan out slightly in screen pixels so no stop number is ever hidden.
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
@@ -499,32 +500,100 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
     markersRef.current.forEach((m) => m.remove());
     markersRef.current = [];
 
-    for (const vp of viewpoints) {
+    const hasPlaced = viewpoints.some((v) => v.gpsSource !== 'unplaced');
+    const visibleStops = hasPlaced
+      ? viewpoints.filter((v) => v.gpsSource !== 'unplaced')
+      : viewpoints;
+
+    const orderedStops = [...visibleStops].sort(
+      (a, b) => (stopNumberById.get(a.id) ?? 9999) - (stopNumberById.get(b.id) ?? 9999)
+    );
+
+    // Group stops within ~35m of each other so co-located photos/videos fan out cleanly
+    const clusterOffsets = new Map<string, [number, number]>();
+    const visited = new Set<string>();
+    const cosLat = Math.cos(((orderedStops[0]?.location.lat ?? 28) * Math.PI) / 180);
+
+    for (let i = 0; i < orderedStops.length; i++) {
+      const seed = orderedStops[i];
+      if (visited.has(seed.id)) continue;
+      const cluster = [seed];
+      visited.add(seed.id);
+
+      for (let j = i + 1; j < orderedStops.length; j++) {
+        const cand = orderedStops[j];
+        if (visited.has(cand.id)) continue;
+        const dLatM = (cand.location.lat - seed.location.lat) * 111320;
+        const dLonM = (cand.location.lon - seed.location.lon) * 111320 * cosLat;
+        if (Math.hypot(dLatM, dLonM) <= 35) {
+          cluster.push(cand);
+          visited.add(cand.id);
+        }
+      }
+
+      if (cluster.length === 1) {
+        clusterOffsets.set(seed.id, [0, 0]);
+      } else {
+        const radius = Math.min(28, 14 + cluster.length * 2.5);
+        cluster.forEach((vp, idx) => {
+          const angle = -Math.PI / 2 + (idx * 2 * Math.PI) / cluster.length;
+          clusterOffsets.set(vp.id, [
+            Math.round(Math.cos(angle) * radius),
+            Math.round(Math.sin(angle) * radius),
+          ]);
+        });
+      }
+    }
+
+    const formatStopShortLabel = (vp: Viewpoint): string => {
+      const isCameraAutoName = /^(?:PXL|IMG|VID|MVIMG|DSC)\s*\d{6,}/i.test(vp.name.trim());
+      if (isCameraAutoName && vp.recordedAt) {
+        const d = new Date(vp.recordedAt);
+        if (!Number.isNaN(d.getTime())) {
+          return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+        }
+      }
+      return vp.name.length > 18 ? `${vp.name.slice(0, 17)}…` : vp.name;
+    };
+
+    for (const vp of orderedStops) {
       const stopNum = stopNumberById.get(vp.id) ?? 1;
       const isActive = vp.id === activeViewpoint.id;
+      const shortLabel = formatStopShortLabel(vp);
+      const timeTitle = vp.recordedAt
+        ? new Date(vp.recordedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+        : '';
 
       const el = document.createElement('button');
       el.type = 'button';
-      el.className = `map-stop-marker ${isActive ? 'active' : ''}`;
-      el.title = `#${stopNum} ${vp.name} (${Math.round(vp.location.alt)} m) — click to open`;
+      el.className = `map-stop-marker ${isActive ? 'active' : 'compact'}`;
+      el.style.zIndex = isActive ? '14' : String(2 + (stopNum % 8));
+      el.title = `#${stopNum} ${vp.name}${timeTitle ? ` · ${timeTitle}` : ''} (${Math.round(vp.location.alt)} m) — tap to open`;
+      el.setAttribute('aria-label', `Stop ${stopNum}: ${vp.name}`);
 
       const badge = document.createElement('span');
       badge.className = 'map-stop-num';
       badge.textContent = String(stopNum);
-
-      const label = document.createElement('span');
-      label.className = 'map-stop-label';
-      label.textContent = vp.name;
-
       el.appendChild(badge);
-      el.appendChild(label);
+
+      if (isActive) {
+        const label = document.createElement('span');
+        label.className = 'map-stop-label';
+        label.textContent = shortLabel;
+        el.appendChild(label);
+      }
 
       el.addEventListener('click', (e) => {
         e.stopPropagation();
         onSelectViewpoint(vp.id, true);
       });
 
-      const marker = new maplibregl.Marker({ element: el, anchor: 'bottom' })
+      const offset = clusterOffsets.get(vp.id) ?? [0, 0];
+      const marker = new maplibregl.Marker({
+        element: el,
+        anchor: 'center',
+        offset,
+      })
         .setLngLat([vp.location.lon, vp.location.lat])
         .addTo(map);
       markersRef.current.push(marker);
@@ -535,9 +604,12 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
     const map = mapRef.current;
     if (!map || viewpoints.length === 0) return;
 
-    if (viewpoints.length === 1) {
+    const placed = viewpoints.filter((v) => v.gpsSource !== 'unplaced');
+    const targets = placed.length > 0 ? placed : viewpoints;
+
+    if (targets.length === 1) {
       map.flyTo({
-        center: [viewpoints[0].location.lon, viewpoints[0].location.lat],
+        center: [targets[0].location.lon, targets[0].location.lat],
         zoom: 14.2,
         pitch: is3D ? 68 : 0,
       });
@@ -545,7 +617,7 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
     }
 
     const bounds = new maplibregl.LngLatBounds();
-    for (const vp of viewpoints) bounds.extend([vp.location.lon, vp.location.lat]);
+    for (const vp of targets) bounds.extend([vp.location.lon, vp.location.lat]);
     for (const pt of hikeRoute.fullPath) bounds.extend([pt.lon, pt.lat]);
 
     map.fitBounds(bounds, {

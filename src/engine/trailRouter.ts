@@ -435,6 +435,23 @@ function aStarRoute(
 }
 
 /**
+ * Strict, transitive chronological comparator for hike stops.
+ * Valid capture timestamps sort ascending; ties break deterministically by filename/name/id;
+ * items without a valid timestamp sort after timestamped ones.
+ */
+export function compareViewpointsChronologically(a: Viewpoint, b: Viewpoint): number {
+  const ta = a.recordedAt ? Date.parse(a.recordedAt) : NaN;
+  const tb = b.recordedAt ? Date.parse(b.recordedAt) : NaN;
+  const aValid = Number.isFinite(ta);
+  const bValid = Number.isFinite(tb);
+  if (aValid && bValid && ta !== tb) return ta - tb;
+  if (aValid !== bValid) return aValid ? -1 : 1;
+  const nameCmp = (a.fileName ?? a.name).localeCompare(b.fileName ?? b.name);
+  if (nameCmp !== 0) return nameCmp;
+  return a.id.localeCompare(b.id);
+}
+
+/**
  * Reconstructs the most likely walked hiking route connecting all photo/video
  * viewpoints in chronological order using OpenStreetMap (or Gran Canaria Sendero)
  * walking trails, and computes distance + elevation gain/loss + total vertical distance.
@@ -448,13 +465,12 @@ export function reconstructHikeRoute(
   const snapToTrails = options?.snapToTrails ?? true;
   const maxSnapM = options?.maxSnapM ?? 650;
 
-  // Sort stops chronologically by capture timestamp (falling back to original order)
-  const ordered = [...viewpoints].sort((a, b) => {
-    const ta = a.recordedAt ? Date.parse(a.recordedAt) : NaN;
-    const tb = b.recordedAt ? Date.parse(b.recordedAt) : NaN;
-    if (Number.isFinite(ta) && Number.isFinite(tb)) return ta - tb;
-    return 0;
-  });
+  // Exclude unplaced (GPS-less) stops from trail legs whenever at least one stop has real coordinates
+  const placed = viewpoints.filter((v) => v.gpsSource !== 'unplaced');
+  const routeStops = placed.length > 0 ? placed : viewpoints;
+
+  // Sort stops chronologically by capture timestamp (strict transitive tie-breaking)
+  const ordered = [...routeStops].sort(compareViewpointsChronologically);
 
   // Build elevation-weighted undirected adjacency list
   const adj = new Map<string, AdjEdge[]>();

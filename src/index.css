@@ -604,30 +604,48 @@ select {
 .map-stop-marker {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 5px;
   background: hsla(220, 18%, 9%, 0.92);
-  border: 1.5px solid hsla(24, 82%, 58%, 0.78);
+  border: 1.5px solid hsla(24, 82%, 58%, 0.85);
   border-radius: var(--radius-pill);
   padding: 3px 8px 3px 3px;
   color: var(--ink-primary);
   cursor: pointer;
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.52);
-  transition: transform 140ms ease;
+  box-shadow: 0 5px 14px rgba(0, 0, 0, 0.52);
+  transition: transform 140ms ease, border-color 140ms ease;
+}
+
+.map-stop-marker.compact {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: 50%;
+  background: var(--accent-terracotta);
+  border: 2px solid rgba(255, 255, 255, 0.9);
+}
+
+.map-stop-marker.compact .map-stop-num {
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  font-size: 0.72rem;
 }
 
 .map-stop-marker:hover {
-  transform: scale(1.06);
-  z-index: 10;
+  transform: scale(1.12);
+  z-index: 16 !important;
 }
 
 .map-stop-marker.active {
   border-color: #fff;
   background: var(--accent-terracotta);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.62);
 }
 
 .map-stop-num {
-  width: 19px;
-  height: 19px;
+  width: 20px;
+  height: 20px;
   border-radius: 50%;
   background: var(--accent-terracotta);
   color: #fff;
@@ -636,6 +654,7 @@ select {
   font-weight: 700;
   display: grid;
   place-items: center;
+  flex-shrink: 0;
 }
 
 .map-stop-marker.active .map-stop-num {
@@ -645,8 +664,31 @@ select {
 
 .map-stop-label {
   font-size: 0.71rem;
-  font-weight: 600;
+  font-weight: 700;
   white-space: nowrap;
+  font-family: var(--font-mono);
+}
+
+.vp-stop-num {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: hsla(24, 82%, 58%, 0.18);
+  border: 1px solid hsla(24, 82%, 58%, 0.55);
+  color: var(--accent-terracotta);
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  font-weight: 700;
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.vp-stop-num.unplaced {
+  background: hsla(38, 85%, 56%, 0.14);
+  border-color: hsla(38, 85%, 56%, 0.5);
+  color: #f4c977;
+  font-size: 0.62rem;
 }
 
 /* Non-overlapping Elevation Profile & Hike Stats Footer Bar */

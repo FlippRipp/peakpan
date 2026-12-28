@@ -12,6 +12,8 @@ import {
   computeHorizontalFovDeg,
   defaultVideoHfovDeg,
   parseJpegExifBuffer,
+  parsePixelFilenameUtc,
+  resolveCaptureTimestamp,
 } from '../exifMetadata';
 import { checkLineOfSight, computeHorizonProfile, createGranCanariaSyntheticDem } from '../dem';
 import { estimateFrameShift } from '../motionTracker';
@@ -20,9 +22,13 @@ import {
   matchSkylineToHorizon,
   sampleHorizonElevation,
 } from '../skylineMatcher';
-import { createGranCanariaDemoTrailGraph, reconstructHikeRoute } from '../trailRouter';
+import {
+  compareViewpointsChronologically,
+  createGranCanariaDemoTrailGraph,
+  reconstructHikeRoute,
+} from '../trailRouter';
 import { GRAN_CANARIA_DEMO_VIEWPOINTS } from '../../demo/granCanariaDemo';
-import type { VideoCalibration } from '../../types';
+import type { VideoCalibration, Viewpoint } from '../../types';
 
 describe('geodesy & 3D rectilinear camera projection', () => {
   it('computes accurate bearing and distance from Roque Nublo to Pico de las Nieves', () => {
@@ -401,5 +407,133 @@ describe('DEM horizon synthesis, line-of-sight, skyline matcher & trail router',
     expect(est.dx).toBeCloseTo(shiftPx, 0);
     expect(Math.abs(est.dy)).toBeLessThanOrEqual(1);
     expect(est.score).toBeGreaterThan(0.95);
+  });
+
+  it('converts EXIF DateTimeOriginal + OffsetTimeOriginal (+01:00) + SubSecTimeOriginal to exact UTC', () => {
+    // Build minimal little-endian JPEG APP1 EXIF with IFD0 -> ExifIFD containing 0x9003, 0x9011, 0x9291
+    const buf = new ArrayBuffer(512);
+    const view = new DataView(buf);
+    const bytes = new Uint8Array(buf);
+    const writeAscii = (off: number, s: string) => {
+      for (let i = 0; i < s.length; i++) bytes[off + i] = s.charCodeAt(i);
+      bytes[off + s.length] = 0;
+    };
+
+    // SOI + APP1 marker + len + "Exif\0\0"
+    view.setUint16(0, 0xffd8);
+    view.setUint16(2, 0xffe1);
+    view.setUint16(4, 300);
+    writeAscii(6, 'Exif');
+    bytes[10] = 0;
+    bytes[11] = 0;
+
+    const tiff = 12;
+    view.setUint16(tiff, 0x4949); // II little endian
+    view.setUint16(tiff + 2, 42, true);
+    view.setUint32(tiff + 4, 8, true); // IFD0 offset = 8
+
+    // IFD0 at tiff + 8: 1 entry -> ExifIFDPointer (0x8769) at tiff + 40
+    view.setUint16(tiff + 8, 1, true);
+    view.setUint16(tiff + 10, 0x8769, true);
+    view.setUint16(tiff + 12, 4, true); // LONG
+    view.setUint32(tiff + 14, 1, true);
+    view.setUint32(tiff + 18, 40, true);
+
+    // ExifIFD at tiff + 40: 3 entries
+    view.setUint16(tiff + 40, 3, true);
+    // Entry 0: DateTimeOriginal (0x9003) -> "2026:12:27 13:00:08\0" at tiff + 120 (len 20)
+    view.setUint16(tiff + 42, 0x9003, true);
+    view.setUint16(tiff + 44, 2, true);
+    view.setUint32(tiff + 46, 20, true);
+    view.setUint32(tiff + 50, 120, true);
+    writeAscii(tiff + 120, '2026:12:27 13:00:08');
+
+    // Entry 1: OffsetTimeOriginal (0x9011) -> "+01:00\0" at tiff + 150 (len 7)
+    view.setUint16(tiff + 54, 0x9011, true);
+    view.setUint16(tiff + 56, 2, true);
+    view.setUint32(tiff + 58, 7, true);
+    view.setUint32(tiff + 62, 150, true);
+    writeAscii(tiff + 150, '+01:00');
+
+    // Entry 2: SubSecTimeOriginal (0x9291) -> "372\0" inline (len 4)
+    view.setUint16(tiff + 66, 0x9291, true);
+    view.setUint16(tiff + 68, 2, true);
+    view.setUint32(tiff + 70, 4, true);
+    writeAscii(tiff + 74, '372');
+
+    const meta = parseJpegExifBuffer(buf);
+    expect(meta.creationTimeHasTz).toBe(true);
+    expect(meta.creationTime).toBe('2026-12-27T12:00:08.372Z');
+  });
+
+  it('interleaves Pixel videos and photos chronologically regardless of local timezone or mtime', () => {
+    expect(parsePixelFilenameUtc('PXL_20261227_120008372.jpg')).toBe('2026-12-27T12:00:08.372Z');
+
+    // Video 11:36:08 UTC (mvhd recorded at end 11:36:13Z)
+    const tVid1 = resolveCaptureTimestamp({
+      kind: 'video',
+      fileName: 'PXL_20261227_113608257.mp4',
+      mp4CreationTime: '2026-12-27T11:36:13.000Z',
+      fallbackMs: Date.parse('2026-12-28T10:00:00Z'), // later copy mtime
+    });
+    // Photo 12:00:08 UTC (taken with EXIF OffsetTimeOriginal +01:00 -> already converted to 12:00:08.372Z)
+    const tPhoto1 = resolveCaptureTimestamp({
+      kind: 'photo',
+      fileName: 'PXL_20261227_120008372.jpg',
+      exifCreationTime: '2026-12-27T12:00:08.372Z',
+      exifHasTz: true,
+      fallbackMs: Date.parse('2026-12-28T09:00:00Z'),
+    });
+    // Photo 12:01:58 UTC whose EXIF lacked OffsetTimeOriginal (misread as 13:01:58Z local) -> PXL_ UTC wins!
+    const tPhoto2 = resolveCaptureTimestamp({
+      kind: 'photo',
+      fileName: 'PXL_20261227_120158925.jpg',
+      exifCreationTime: '2026-12-27T13:01:58.000Z',
+      exifHasTz: false,
+    });
+    // Video 12:12:24 UTC
+    const tVid2 = resolveCaptureTimestamp({
+      kind: 'video',
+      fileName: 'PXL_20261227_121224788.mp4',
+      mp4CreationTime: '2026-12-27T12:12:33.000Z',
+    });
+
+    expect(tVid1).toBe('2026-12-27T11:36:08.257Z');
+    expect(tPhoto1).toBe('2026-12-27T12:00:08.372Z');
+    expect(tPhoto2).toBe('2026-12-27T12:01:58.925Z');
+    expect(tVid2).toBe('2026-12-27T12:12:24.788Z');
+    expect(Date.parse(tVid1)).toBeLessThan(Date.parse(tPhoto1));
+    expect(Date.parse(tPhoto1)).toBeLessThan(Date.parse(tPhoto2));
+    expect(Date.parse(tPhoto2)).toBeLessThan(Date.parse(tVid2));
+  });
+
+  it('orders hike stops chronologically and excludes unplaced GPS-less stops from trail legs', () => {
+    const dem = createGranCanariaSyntheticDem();
+    const graph = createGranCanariaDemoTrailGraph();
+    const base = GRAN_CANARIA_DEMO_VIEWPOINTS;
+
+    const unplaced: Viewpoint = {
+      ...base[0],
+      id: 'vp-unplaced',
+      name: 'No GPS photo',
+      location: { lat: 27.9685, lon: -15.6114, alt: 1813 },
+      recordedAt: '2026-12-27T12:00:00Z',
+      gpsSource: 'unplaced',
+    };
+
+    // Pass stops deliberately shuffled + with an unplaced stop in the middle
+    const shuffled = [base[3], unplaced, base[1], base[0], base[2]];
+    const sorted = [...shuffled].sort(compareViewpointsChronologically);
+    expect(sorted.map((v) => v.id)).toEqual([
+      base[0].id,
+      base[1].id,
+      'vp-unplaced',
+      base[2].id,
+      base[3].id,
+    ]);
+
+    const route = reconstructHikeRoute(shuffled, graph, dem, { snapToTrails: true });
+    expect(route.orderedViewpointIds).toEqual([base[0].id, base[1].id, base[2].id, base[3].id]);
+    expect(route.legs).toHaveLength(3);
   });
 });

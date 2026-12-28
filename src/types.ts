@@ -38,7 +38,7 @@ export interface Viewpoint {
   calibration: VideoCalibration;
   demoTheme?: 'golden' | 'midday' | 'alpenglow' | 'clear';
   motionTracked?: boolean;
-  gpsSource?: 'mp4-metadata' | 'exif-metadata' | 'manual' | 'demo';
+  gpsSource?: 'mp4-metadata' | 'exif-metadata' | 'manual' | 'unplaced' | 'demo';
 }
 
 export interface Peak {

@@ -54,6 +54,7 @@ import {
   computeHorizontalFovDeg,
   defaultVideoHfovDeg,
   extractPhotoExif,
+  resolveCaptureTimestamp,
 } from './engine/exifMetadata';
 import {
   extractMp4MetadataFromUrl,
@@ -71,6 +72,7 @@ import {
   type VideoSkylineSample,
 } from './engine/skylineMatcher';
 import {
+  compareViewpointsChronologically,
   createGranCanariaDemoTrailGraph,
   fetchOsmTrailGraph,
   reconstructHikeRoute,
@@ -149,6 +151,37 @@ function captureImageDataFromUrl(url: string, targetWidth = 360): Promise<ImageD
     };
     img.onerror = () => resolve(null);
     img.src = url;
+  });
+}
+
+function anchorAndSortViewpoints(items: Viewpoint[]): Viewpoint[] {
+  const sorted = [...items].sort(compareViewpointsChronologically);
+  const placedIndices: number[] = [];
+  for (let i = 0; i < sorted.length; i++) {
+    if (sorted[i].gpsSource !== 'unplaced') placedIndices.push(i);
+  }
+  if (placedIndices.length === 0 || placedIndices.length === sorted.length) {
+    return sorted;
+  }
+
+  return sorted.map((vp, idx) => {
+    if (vp.gpsSource !== 'unplaced') return vp;
+    // Anchor unplaced stop near the chronologically closest geotagged stop (instead of Roque Nublo default)
+    let bestIdx = placedIndices[0];
+    let bestDelta = Infinity;
+    const t = vp.recordedAt ? Date.parse(vp.recordedAt) : NaN;
+    for (const pIdx of placedIndices) {
+      const tp = sorted[pIdx].recordedAt ? Date.parse(sorted[pIdx].recordedAt!) : NaN;
+      const delta = Number.isFinite(t) && Number.isFinite(tp) ? Math.abs(t - tp) : Math.abs(pIdx - idx) * 1000;
+      if (delta < bestDelta) {
+        bestDelta = delta;
+        bestIdx = pIdx;
+      }
+    }
+    return {
+      ...vp,
+      location: { ...sorted[bestIdx].location },
+    };
   });
 }
 
@@ -250,15 +283,23 @@ export default function App() {
   }, [activeLat, activeLon]);
 
   // Fetch OpenStreetMap walking trails whenever hike stops change
+  const placedViewpoints = useMemo(() => {
+    const placed = viewpoints.filter((v) => v.gpsSource !== 'unplaced');
+    return placed.length > 0 ? placed : viewpoints;
+  }, [viewpoints]);
+
   const stopSignature = useMemo(
-    () => viewpoints.map((v) => `${v.id}:${v.location.lat.toFixed(4)},${v.location.lon.toFixed(4)}`).join('|'),
-    [viewpoints]
+    () =>
+      placedViewpoints
+        .map((v) => `${v.id}:${v.location.lat.toFixed(4)},${v.location.lon.toFixed(4)}`)
+        .join('|'),
+    [placedViewpoints]
   );
 
   useEffect(() => {
-    if (viewpoints.length < 2) return;
+    if (placedViewpoints.length < 2) return;
     let cancelled = false;
-    fetchOsmTrailGraph(viewpoints).then((graph) => {
+    fetchOsmTrailGraph(placedViewpoints).then((graph) => {
       if (!cancelled) setTrailGraph(graph);
     });
     return () => {
@@ -492,7 +533,7 @@ export default function App() {
       }));
 
       // Step 2 (20% -> 28%): Load dual-zoom Mapterhorn LiDAR DEM tiles for the hike region
-      const geotagged = results.filter((v) => v.gpsSource !== 'manual');
+      const geotagged = results.filter((v) => v.gpsSource !== 'manual' && v.gpsSource !== 'unplaced');
       let sharedDem: ElevationField | null = null;
       let sharedDemCenter: { lat: number; lon: number } | null = null;
 
@@ -558,7 +599,11 @@ export default function App() {
             vp.calibration.panRateScale = 1;
             vp.motionTracked = true;
 
-            if (vp.gpsSource !== 'manual' && trackRes.sampledSkylines.length > 0) {
+            if (
+              vp.gpsSource !== 'manual' &&
+              vp.gpsSource !== 'unplaced' &&
+              trackRes.sampledSkylines.length > 0
+            ) {
               setImportProgress({
                 fraction: itemStart + itemSpan * 0.9,
                 label: `Processing ${i + 1} of ${total}`,
@@ -586,7 +631,12 @@ export default function App() {
           } catch {
             // Gracefully keep video playable even if codec cannot be decoded on this device
           }
-        } else if (vp.source === 'photo' && vp.imageUrl && vp.gpsSource !== 'manual') {
+        } else if (
+          vp.source === 'photo' &&
+          vp.imageUrl &&
+          vp.gpsSource !== 'manual' &&
+          vp.gpsSource !== 'unplaced'
+        ) {
           setImportProgress({
             fraction: itemStart + itemSpan * 0.35,
             label: `Processing ${i + 1} of ${total}`,
@@ -705,8 +755,13 @@ export default function App() {
               durationSec: meta.durationSec && meta.durationSec > 0 ? meta.durationSec : dims.duration,
               width: dims.width,
               height: dims.height,
-              recordedAt: meta.creationTime ?? new Date(file.lastModified).toISOString(),
-              gpsSource: hasGps ? 'mp4-metadata' : 'manual',
+              recordedAt: resolveCaptureTimestamp({
+                kind: 'video',
+                fileName: file.name,
+                mp4CreationTime: meta.creationTime,
+                fallbackMs: file.lastModified,
+              }),
+              gpsSource: hasGps ? 'mp4-metadata' : 'unplaced',
               motionTracked: false,
               calibration: {
                 startYawDeg: 0,
@@ -745,7 +800,7 @@ export default function App() {
               name: baseName,
               subtitle: hasGps
                 ? `Photo${exif.headingDeg !== undefined ? ` · Compass ${Math.round(exif.headingDeg)}°` : ' · EXIF GPS'}`
-                : 'Photo · set GPS in Peaks tab',
+                : 'Photo · no GPS (set in Stops tab)',
               location: loc,
               cameraHeightM: 1.7,
               source: 'photo',
@@ -754,8 +809,15 @@ export default function App() {
               durationSec: 1,
               width: dims.width,
               height: dims.height,
-              recordedAt: exif.creationTime ?? new Date(file.lastModified).toISOString(),
-              gpsSource: hasGps ? 'exif-metadata' : 'manual',
+              recordedAt: resolveCaptureTimestamp({
+                kind: 'photo',
+                fileName: file.name,
+                exifCreationTime: exif.creationTime,
+                exifHasTz: exif.creationTimeHasTz,
+                exifGpsUtcTime: exif.gpsUtcTime,
+                fallbackMs: file.lastModified,
+              }),
+              gpsSource: hasGps ? 'exif-metadata' : 'unplaced',
               motionTracked: true,
               calibration: {
                 startYawDeg: exif.headingDeg ?? 0,
@@ -771,8 +833,11 @@ export default function App() {
           }
         }
 
+        // Sort chronologically & anchor any GPS-less stops to nearest geotagged stop before processing
+        const orderedAdded = anchorAndSortViewpoints(added);
+
         // Process all videos & photos upfront so clicking any stop later is instant!
-        const processed = await preprocessViewpointsBatch(added);
+        const processed = await preprocessViewpointsBatch(orderedAdded);
         const userGeotagged = processed.filter(
           (v) => v.gpsSource === 'mp4-metadata' || v.gpsSource === 'exif-metadata'
         );
@@ -780,12 +845,13 @@ export default function App() {
         setViewpoints((prev) => {
           const onlyDemos = prev.length > 0 && prev.every((v) => v.source === 'demo');
           if (prev.length === 0 || (onlyDemos && userGeotagged.length >= 1)) {
-            return processed;
+            return anchorAndSortViewpoints(processed);
           }
-          return [...processed, ...prev];
+          return anchorAndSortViewpoints([...prev, ...processed]);
         });
 
-        setActiveId(processed[0].id);
+        const firstStop = userGeotagged[0] ?? processed[0];
+        setActiveId(firstStop.id);
         setCurrentTime(0);
         setIsPlaying(false);
         setShowDemOverlay(true);
@@ -884,8 +950,13 @@ export default function App() {
               durationSec: meta.durationSec && meta.durationSec > 0 ? meta.durationSec : dims.duration,
               width: dims.width,
               height: dims.height,
-              recordedAt: meta.creationTime ?? new Date(item.mtimeMs).toISOString(),
-              gpsSource: hasGps ? 'mp4-metadata' : 'manual',
+              recordedAt: resolveCaptureTimestamp({
+                kind: 'video',
+                fileName: item.displayName,
+                mp4CreationTime: meta.creationTime,
+                fallbackMs: item.mtimeMs,
+              }),
+              gpsSource: hasGps ? 'mp4-metadata' : 'unplaced',
               motionTracked: false,
               calibration: {
                 startYawDeg: 0,
@@ -933,8 +1004,15 @@ export default function App() {
               durationSec: 1,
               width: dims.width,
               height: dims.height,
-              recordedAt: exif.creationTime ?? new Date(item.mtimeMs).toISOString(),
-              gpsSource: hasGps ? 'exif-metadata' : 'manual',
+              recordedAt: resolveCaptureTimestamp({
+                kind: 'photo',
+                fileName: item.displayName,
+                exifCreationTime: exif.creationTime,
+                exifHasTz: exif.creationTimeHasTz,
+                exifGpsUtcTime: exif.gpsUtcTime,
+                fallbackMs: item.mtimeMs,
+              }),
+              gpsSource: hasGps ? 'exif-metadata' : 'unplaced',
               motionTracked: true,
               calibration: {
                 startYawDeg: exif.headingDeg ?? 0,
@@ -950,8 +1028,11 @@ export default function App() {
           }
         }
 
+        // Sort chronologically & anchor any GPS-less stops before processing
+        const orderedAdded = anchorAndSortViewpoints(added);
+
         // Process all videos & photos upfront with progress bar so playback/switching is instant!
-        const processed = await preprocessViewpointsBatch(added);
+        const processed = await preprocessViewpointsBatch(orderedAdded);
         const userGeotagged = processed.filter(
           (v) => v.gpsSource === 'mp4-metadata' || v.gpsSource === 'exif-metadata'
         );
@@ -959,12 +1040,13 @@ export default function App() {
         setViewpoints((prev) => {
           const onlyDemos = prev.length > 0 && prev.every((v) => v.source === 'demo');
           if (prev.length === 0 || (onlyDemos && userGeotagged.length >= 1)) {
-            return processed;
+            return anchorAndSortViewpoints(processed);
           }
-          return [...processed, ...prev];
+          return anchorAndSortViewpoints([...prev, ...processed]);
         });
 
-        setActiveId(processed[0].id);
+        const firstStop = userGeotagged[0] ?? processed[0];
+        setActiveId(firstStop.id);
         setCurrentTime(0);
         setIsPlaying(false);
         setShowDemOverlay(true);
@@ -1099,7 +1181,7 @@ export default function App() {
   useEffect(() => {
     if (!activeViewpoint || !horizonProfile || demStatus !== 'terrarium') return;
     if (activeViewpoint.source === 'demo') return;
-    if (activeViewpoint.gpsSource === 'manual') return;
+    if (activeViewpoint.gpsSource === 'manual' || activeViewpoint.gpsSource === 'unplaced') return;
     const calBy = activeViewpoint.calibration.calibratedBy;
     if (calBy === 'manual' || calBy === 'landmarks' || calBy === 'skyline') return;
     if (autoAlignedIdsRef.current.has(activeViewpoint.id)) return;
@@ -1871,6 +1953,7 @@ export default function App() {
           open={drawerOpen}
           activeTab={drawerTab}
           viewpoints={viewpoints}
+          stopNumberById={stopNumberById}
           activeViewpoint={activeViewpoint}
           peaks={peaks}
           interactionMode={interactionMode}

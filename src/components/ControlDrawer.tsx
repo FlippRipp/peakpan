@@ -23,6 +23,7 @@ interface ControlDrawerProps {
   open: boolean;
   activeTab: DrawerTab;
   viewpoints: Viewpoint[];
+  stopNumberById: Map<string, number>;
   activeViewpoint: Viewpoint;
   peaks: Peak[];
   interactionMode: InteractionMode;
@@ -57,10 +58,18 @@ const PIXEL_LENS_PRESETS = [
   { label: '2× Tele', fov: 36 },
 ];
 
+function formatCaptureClock(recordedAt?: string): string | null {
+  if (!recordedAt) return null;
+  const d = new Date(recordedAt);
+  if (Number.isNaN(d.getTime())) return null;
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
+}
+
 export const ControlDrawer: React.FC<ControlDrawerProps> = ({
   open,
   activeTab,
   viewpoints,
+  stopNumberById,
   activeViewpoint,
   peaks,
   interactionMode,
@@ -162,46 +171,59 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
                 </span>
               </h2>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                {viewpoints.map((vp) => {
-                  const isActive = vp.id === activeViewpoint.id;
-                  return (
-                    <div
-                      key={vp.id}
-                      className={`vp-item ${isActive ? 'active' : ''}`}
-                      onClick={() => onSelectViewpoint(vp.id)}
-                      role="button"
-                      tabIndex={0}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') onSelectViewpoint(vp.id);
-                      }}
-                    >
-                      <div style={{ minWidth: 0 }}>
-                        <div className="vp-item-title">{vp.name}</div>
-                        <div className="vp-item-sub">
-                          {vp.location.lat.toFixed(4)}°, {vp.location.lon.toFixed(4)}° · {Math.round(vp.location.alt)} m
+                {[...viewpoints]
+                  .sort((a, b) => (stopNumberById.get(a.id) ?? 9999) - (stopNumberById.get(b.id) ?? 9999))
+                  .map((vp) => {
+                    const isActive = vp.id === activeViewpoint.id;
+                    const stopNum = stopNumberById.get(vp.id);
+                    const clock = formatCaptureClock(vp.recordedAt);
+                    const isUnplaced = vp.gpsSource === 'unplaced';
+                    return (
+                      <div
+                        key={vp.id}
+                        className={`vp-item ${isActive ? 'active' : ''}`}
+                        onClick={() => onSelectViewpoint(vp.id)}
+                        role="button"
+                        tabIndex={0}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') onSelectViewpoint(vp.id);
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
+                          <span className={`vp-stop-num ${isUnplaced ? 'unplaced' : ''}`}>
+                            {stopNum ?? '?'}
+                          </span>
+                          <div style={{ minWidth: 0 }}>
+                            <div className="vp-item-title">{vp.name}</div>
+                            <div className="vp-item-sub">
+                              {clock ? `${clock} · ` : ''}
+                              {isUnplaced
+                                ? 'No GPS'
+                                : `${vp.location.lat.toFixed(4)}°, ${vp.location.lon.toFixed(4)}° · ${Math.round(vp.location.alt)} m`}
+                            </div>
+                          </div>
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                          <span className={`vp-pill ${vp.source !== 'demo' ? 'video' : ''}`}>
+                            {vp.source === 'video' ? 'MP4' : vp.source === 'photo' ? 'Photo' : 'Demo'}
+                          </span>
+                          {viewpoints.length > 1 && (
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              title="Remove viewpoint"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onDeleteViewpoint(vp.id);
+                              }}
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          )}
                         </div>
                       </div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-                        <span className={`vp-pill ${vp.source !== 'demo' ? 'video' : ''}`}>
-                          {vp.source === 'video' ? 'MP4' : vp.source === 'photo' ? 'Photo' : 'Demo'}
-                        </span>
-                        {viewpoints.length > 1 && (
-                          <button
-                            type="button"
-                            className="icon-btn"
-                            title="Remove viewpoint"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onDeleteViewpoint(vp.id);
-                            }}
-                          >
-                            <Trash2 size={13} />
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
+                    );
+                  })}
               </div>
             </div>
 
