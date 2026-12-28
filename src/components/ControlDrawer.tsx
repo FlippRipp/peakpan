@@ -169,8 +169,8 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
                         </div>
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-                        <span className={`vp-pill ${vp.source === 'video' ? 'video' : ''}`}>
-                          {vp.source === 'video' ? 'MP4' : 'Demo'}
+                        <span className={`vp-pill ${vp.source !== 'demo' ? 'video' : ''}`}>
+                          {vp.source === 'video' ? 'MP4' : vp.source === 'photo' ? 'Photo' : 'Demo'}
                         </span>
                         {viewpoints.length > 1 && (
                           <button
@@ -293,7 +293,7 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
         {activeTab === 'import' && (
           <>
             <div className="section-card">
-              <h2 className="section-title">Import Google Pixel Pan Videos</h2>
+              <h2 className="section-title">Import Hike Photos & Pixel Videos</h2>
               <div
                 className={`dropzone ${dragging ? 'dragging' : ''}`}
                 onClick={() => fileInputRef.current?.click()}
@@ -311,15 +311,15 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
                 }}
               >
                 <Film size={26} style={{ color: 'var(--accent-terracotta)' }} />
-                <div className="dropzone-title">Drop Pixel .mp4 / .mov pan videos</div>
+                <div className="dropzone-title">Drop Pixel .mp4 videos & .jpg photos</div>
                 <div className="dropzone-hint">
-                  Everything stays 100% local in your browser. PeakPan reads embedded ISO-6709 GPS tags directly from MP4 headers and fetches real elevation tiles for skyline alignment.
+                  100% local in your browser. PeakPan reads GPS, timestamps, compass heading, and focal length from EXIF & MP4 headers, guesses the walking trail on OpenStreetMap, and calculates distance + vertical gain/loss.
                 </div>
               </div>
               <input
                 ref={fileInputRef}
                 type="file"
-                accept="video/mp4,video/quicktime,video/*"
+                accept="video/mp4,video/quicktime,video/*,image/jpeg,image/webp,image/*"
                 multiple
                 style={{ display: 'none' }}
                 onChange={(e) => {
@@ -332,13 +332,13 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
             </div>
 
             <div className="section-card">
-              <h2 className="section-title">Pixel Pan Workflow</h2>
+              <h2 className="section-title">Hike Route & Pan Workflow</h2>
               <div className="status-note">
-                <strong>1. Drop videos:</strong> Original Google Pixel camera MP4s include GPS coordinates in the <code>©xyz</code> metadata atom.
+                <strong>1. Drop a hike's photos & videos:</strong> Captures sort chronologically using EXIF/MP4 timestamps and snap onto OpenStreetMap walking trails to infer the route you walked.
                 <br />
-                <strong>2. Track pan motion:</strong> PeakPan optically tracks horizontal & vertical rotation frame-by-frame so pins stay locked even if your pan speeds up or pauses.
+                <strong>2. Explore in 3D Topo + Satellite:</strong> Inspect total distance walked, vertical distance traversed, and click any stop along the route.
                 <br />
-                <strong>3. Align to DEM skyline:</strong> Auto-match the ridge line against elevation data, or drag the green DEM contour directly over the mountains.
+                <strong>3. Align & jump between stops:</strong> Auto-align the DEM mountain skyline or drag the green ridge contour so pins lock onto every other stop and summit.
               </div>
             </div>
           </>

@@ -18,7 +18,7 @@ export interface VideoCalibration {
   panRateScale: number; // multiplier on tracked/linear pan curve
   linearSweepDeg: number; // total pan sweep if keyframes are empty (+ = clockwise)
   keyframes: PanKeyframe[];
-  calibratedBy: 'default' | 'skyline' | 'manual' | 'landmarks';
+  calibratedBy: 'default' | 'skyline' | 'manual' | 'landmarks' | 'exif-compass';
 }
 
 export interface Viewpoint {
@@ -27,8 +27,9 @@ export interface Viewpoint {
   subtitle?: string;
   location: GeoPoint;
   cameraHeightM: number;
-  source: 'demo' | 'video';
+  source: 'demo' | 'video' | 'photo';
   videoUrl?: string;
+  imageUrl?: string;
   fileName?: string;
   durationSec: number;
   width: number;
@@ -37,7 +38,7 @@ export interface Viewpoint {
   calibration: VideoCalibration;
   demoTheme?: 'golden' | 'midday' | 'alpenglow' | 'clear';
   motionTracked?: boolean;
-  gpsSource?: 'mp4-metadata' | 'manual' | 'demo';
+  gpsSource?: 'mp4-metadata' | 'exif-metadata' | 'manual' | 'demo';
 }
 
 export interface Peak {
@@ -76,6 +77,7 @@ export interface ProjectedPin {
   kind: 'viewpoint' | 'peak';
   label: string;
   subtitle?: string;
+  stopNumber?: number;
   azimuthDeg: number;
   elevationDeg: number;
   distanceM: number;
@@ -96,3 +98,79 @@ export interface SkylineMatchResult {
   meanErrorDeg: number;
   extractedSkylineDeg: Array<{ azimuthDeg: number; elevationDeg: number }>;
 }
+
+// --- Trail Routing & Hike Reconstruction Types ---
+
+export interface TrailNode {
+  id: string;
+  lat: number;
+  lon: number;
+}
+
+export interface TrailEdge {
+  from: string;
+  to: string;
+  highway: string;
+  name?: string;
+  ref?: string;
+}
+
+export interface TrailGraph {
+  source: 'osm' | 'gc-sendero';
+  nodes: Map<string, TrailNode>;
+  edges: TrailEdge[];
+  /** Individual trail polylines for map visualization */
+  polylines: Array<{ name?: string; ref?: string; highway: string; coords: Array<[number, number]> }>;
+}
+
+export interface ReconstructedLeg {
+  fromViewpointId: string;
+  toViewpointId: string;
+  mode: 'osm-trail' | 'gc-sendero' | 'direct';
+  trailNames: string[];
+  coords: Array<{ lat: number; lon: number }>;
+  distanceM: number;
+}
+
+export interface ElevationSample {
+  distM: number;
+  altM: number;
+  lat: number;
+  lon: number;
+}
+
+export interface RouteStopMarker {
+  viewpointId: string;
+  stopNumber: number;
+  name: string;
+  source: Viewpoint['source'];
+  distM: number;
+  altM: number;
+  lat: number;
+  lon: number;
+  recordedAt?: string;
+}
+
+export interface HikeStats {
+  totalDistanceM: number;
+  ascentM: number;
+  descentM: number;
+  totalVerticalM: number; // ascentM + descentM
+  minAltM: number;
+  maxAltM: number;
+  matchedTrailLegs: number;
+  totalLegs: number;
+  profile: ElevationSample[];
+  stopMarkers: RouteStopMarker[];
+}
+
+export interface HikeRoute {
+  orderedViewpointIds: string[];
+  legs: ReconstructedLeg[];
+  fullPath: Array<{ lat: number; lon: number }>;
+  stats: HikeStats;
+  trailSource: 'osm' | 'gc-sendero';
+}
+
+export type MapLayerStyle = 'hybrid' | 'satellite' | 'topo';
+export type WorkspaceView = 'route' | 'split' | 'viewer';

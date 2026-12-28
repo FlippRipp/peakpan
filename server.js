@@ -11,6 +11,7 @@ const HOST = process.env.K_SERVICE ? '0.0.0.0' : '127.0.0.1';
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
@@ -30,6 +31,11 @@ const server = http.createServer(async (req, res) => {
 
     let stat = await fs.stat(filePath).catch(() => null);
     if (!stat || stat.isDirectory()) {
+      if (safePath.startsWith('/assets/')) {
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Asset Not Found');
+        return;
+      }
       filePath = path.join(DIST_DIR, 'index.html');
       stat = await fs.stat(filePath);
     }

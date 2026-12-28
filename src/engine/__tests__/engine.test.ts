@@ -8,9 +8,12 @@ import {
   unprojectScreenToDirection,
 } from '../geo';
 import { parseIso6709, parseMp4MoovBuffer } from '../mp4Metadata';
+import { parseJpegExifBuffer } from '../exifMetadata';
 import { checkLineOfSight, computeHorizonProfile, createGranCanariaSyntheticDem } from '../dem';
 import { estimateFrameShift } from '../motionTracker';
 import { matchSkylineToHorizon, sampleHorizonElevation } from '../skylineMatcher';
+import { createGranCanariaDemoTrailGraph, reconstructHikeRoute } from '../trailRouter';
+import { GRAN_CANARIA_DEMO_VIEWPOINTS } from '../../demo/granCanariaDemo';
 import type { VideoCalibration } from '../../types';
 
 describe('geodesy & 3D rectilinear camera projection', () => {
@@ -19,7 +22,6 @@ describe('geodesy & 3D rectilinear camera projection', () => {
     const picoNieves = { lat: 27.9619, lon: -15.5718, alt: 1949 };
 
     const angles = computeLookAngles(roqueNublo, picoNieves);
-    // Pico de las Nieves is ~3.95 km ESE (~100.6°) and slightly above Roque Nublo
     expect(angles.horizontalDistanceM).toBeGreaterThan(3800);
     expect(angles.horizontalDistanceM).toBeLessThan(4100);
     expect(angles.azimuthDeg).toBeGreaterThan(95);
@@ -56,7 +58,7 @@ describe('geodesy & 3D rectilinear camera projection', () => {
       keyframes: [],
       calibratedBy: 'default',
     };
-    const pose = evaluateCameraPose(cal, 5, 10, 16 / 9); // yaw = 140
+    const pose = evaluateCameraPose(cal, 5, 10, 16 / 9);
     const patch = solveSinglePointCalibration(cal, pose, 0.5, 0.5, 152.5, 3.0);
     expect(patch.startYawDeg).toBeCloseTo(102.5, 2);
     expect(patch.basePitchDeg).toBeCloseTo(3.0, 2);
@@ -78,7 +80,7 @@ describe('geodesy & 3D rectilinear camera projection', () => {
   });
 });
 
-describe('Pixel MP4 GPS metadata parser', () => {
+describe('Pixel MP4 GPS & JPEG EXIF parsers', () => {
   it('parses ISO 6709 GPS coordinates with and without altitude', () => {
     const withAlt = parseIso6709('+27.9685-015.6114+1813.5/');
     expect(withAlt).toEqual({ lat: 27.9685, lon: -15.6114, alt: 1813.5 });
@@ -90,8 +92,6 @@ describe('Pixel MP4 GPS metadata parser', () => {
   it('extracts ©xyz GPS atom from a synthetic QuickTime/Pixel moov box', () => {
     const coordStr = '+27.9685-015.6114+1813.0/';
     const strBytes = new TextEncoder().encode(coordStr);
-
-    // Build ©xyz box: 8 header + 2 len + 2 lang + string
     const xyzSize = 8 + 4 + strBytes.length;
     const udtaSize = 8 + xyzSize;
     const moovSize = 8 + udtaSize;
@@ -120,17 +120,104 @@ describe('Pixel MP4 GPS metadata parser', () => {
     const meta = parseMp4MoovBuffer(buf);
     expect(meta.location).toEqual({ lat: 27.9685, lon: -15.6114, alt: 1813 });
   });
+
+  it('extracts GPS, altitude, compass direction, timestamp, and 35mm FOV from synthetic JPEG EXIF', () => {
+    // Construct a minimal little-endian JPEG with APP1 Exif header + IFD0 + ExifIFD + GPSIFD
+    const buf = new ArrayBuffer(512);
+    const view = new DataView(buf);
+    const u8 = new Uint8Array(buf);
+
+    // JPEG SOI + APP1
+    view.setUint16(0, 0xffd8);
+    view.setUint16(2, 0xffe1);
+    view.setUint16(4, 480);
+    u8.set([0x45, 0x78, 0x69, 0x66, 0x00, 0x00], 6); // "Exif\0\0"
+
+    const tiff = 12;
+    view.setUint16(tiff, 0x4949); // little-endian "II"
+    view.setUint16(tiff + 2, 42, true);
+    view.setUint32(tiff + 4, 8, true); // IFD0 at offset 8
+
+    // IFD0: 2 entries (ExifIFD pointer @ 60, GPSIFD pointer @ 120)
+    const ifd0 = tiff + 8;
+    view.setUint16(ifd0, 2, true);
+    // Entry 0: ExifIFD (0x8769)
+    view.setUint16(ifd0 + 2, 0x8769, true);
+    view.setUint16(ifd0 + 4, 4, true);
+    view.setUint32(ifd0 + 6, 1, true);
+    view.setUint32(ifd0 + 10, 60, true);
+    // Entry 1: GPSIFD (0x8825)
+    view.setUint16(ifd0 + 14, 0x8825, true);
+    view.setUint16(ifd0 + 16, 4, true);
+    view.setUint32(ifd0 + 18, 1, true);
+    view.setUint32(ifd0 + 22, 120, true);
+
+    // ExifIFD at tiff + 60: DateTimeOriginal (0x9003) + FocalLengthIn35mmFilm (0xa405 = 24mm)
+    const exifIfd = tiff + 60;
+    view.setUint16(exifIfd, 2, true);
+    view.setUint16(exifIfd + 2, 0x9003, true);
+    view.setUint16(exifIfd + 4, 2, true);
+    view.setUint32(exifIfd + 6, 20, true);
+    view.setUint32(exifIfd + 10, 260, true); // string at tiff + 260
+    const dtBytes = new TextEncoder().encode('2026:12:27 11:30:00\0');
+    u8.set(dtBytes, tiff + 260);
+
+    view.setUint16(exifIfd + 14, 0xa405, true);
+    view.setUint16(exifIfd + 16, 3, true);
+    view.setUint32(exifIfd + 18, 1, true);
+    view.setUint16(exifIfd + 22, 24, true);
+
+    // GPSIFD at tiff + 120: LatRef='N', Lat=27°58'06", LonRef='W', Lon=15°36'41", Alt=1813m, ImgDir=105.5°
+    const gpsIfd = tiff + 120;
+    view.setUint16(gpsIfd, 6, true);
+    let e = gpsIfd + 2;
+    const writeEntry = (tag: number, type: number, count: number, valOrOff: number) => {
+      view.setUint16(e, tag, true);
+      view.setUint16(e + 2, type, true);
+      view.setUint32(e + 4, count, true);
+      view.setUint32(e + 8, valOrOff, true);
+      e += 12;
+    };
+    const writeRat = (relOff: number, num: number, den: number) => {
+      view.setUint32(tiff + relOff, num, true);
+      view.setUint32(tiff + relOff + 4, den, true);
+    };
+
+    writeEntry(0x0001, 2, 2, 0x004e); // 'N\0'
+    writeEntry(0x0002, 5, 3, 300); // lat rationals
+    writeEntry(0x0003, 2, 2, 0x0057); // 'W\0'
+    writeEntry(0x0004, 5, 3, 324); // lon rationals
+    writeEntry(0x0006, 5, 1, 348); // alt rational
+    writeEntry(0x0011, 5, 1, 356); // GPSImgDirection rational
+
+    writeRat(300, 27, 1);
+    writeRat(308, 58, 1);
+    writeRat(316, 66, 10); // 6.6" -> ~27.9685
+    writeRat(324, 15, 1);
+    writeRat(332, 36, 1);
+    writeRat(340, 410, 10); // 41.0" -> ~-15.6114
+    writeRat(348, 1813, 1);
+    writeRat(356, 1055, 10);
+
+    const parsed = parseJpegExifBuffer(buf);
+    expect(parsed.location).toBeDefined();
+    expect(parsed.location!.lat).toBeCloseTo(27.9685, 3);
+    expect(parsed.location!.lon).toBeCloseTo(-15.6114, 3);
+    expect(parsed.location!.alt).toBeCloseTo(1813, 1);
+    expect(parsed.headingDeg).toBeCloseTo(105.5, 1);
+    expect(parsed.focalLength35mm).toBe(24);
+    expect(parsed.hfovDeg).toBeCloseTo(73.7, 0);
+    expect(parsed.creationTime).toBe('2026-12-27T11:30:00.000Z');
+  });
 });
 
-describe('DEM horizon synthesis, line-of-sight & skyline matcher', () => {
+describe('DEM horizon synthesis, line-of-sight, skyline matcher & trail router', () => {
   it('computes 360° horizon and recovers true camera heading from a synthetic skyline', () => {
     const dem = createGranCanariaSyntheticDem();
     const roqueNublo = { lat: 27.9685, lon: -15.6114, alt: 1813 };
     const profile = computeHorizonProfile(dem, roqueNublo, 1.7, { stepDeg: 0.5, maxDistanceM: 32000 });
-
     expect(profile.elevationsDeg.length).toBe(720);
 
-    // Generate a synthetic observed skyline centered at trueYaw = 104°, pitch = -1.5°
     const trueYaw = 104;
     const truePitch = -1.5;
     const hfov = 67;
@@ -162,6 +249,21 @@ describe('DEM horizon synthesis, line-of-sight & skyline matcher', () => {
     const picoNieves = { lat: 27.9619, lon: -15.5718, alt: 1949 };
     const los = checkLineOfSight(dem, roqueNublo, 1.7, picoNieves);
     expect(los.visible).toBe(true);
+  });
+
+  it('reconstructs walked Gran Canaria hiking route via A* and computes distance & total vertical traversed', () => {
+    const dem = createGranCanariaSyntheticDem();
+    const graph = createGranCanariaDemoTrailGraph();
+    const route = reconstructHikeRoute(GRAN_CANARIA_DEMO_VIEWPOINTS, graph, dem, { snapToTrails: true });
+
+    expect(route.orderedViewpointIds).toHaveLength(4);
+    expect(route.legs).toHaveLength(3);
+    expect(route.stats.matchedTrailLegs).toBe(3);
+    expect(route.stats.totalDistanceM).toBeGreaterThan(12000);
+    expect(route.stats.ascentM).toBeGreaterThan(400);
+    expect(route.stats.descentM).toBeGreaterThan(400);
+    expect(route.stats.totalVerticalM).toBe(route.stats.ascentM + route.stats.descentM);
+    expect(route.stats.stopMarkers).toHaveLength(4);
   });
 
   it('tracks synthetic horizontal pan shift in grayscale frames', () => {

@@ -1,43 +1,49 @@
 # PeakPan
 
-**Interactive mountain video-pan viewer with elevation-based DEM skyline alignment, peak identification, and viewpoint-to-viewpoint pins.**
+**Interactive 3D hiking route reconstructor & mountain video-pan/photo viewer with OpenStreetMap walking-trail inference, DEM skyline alignment, and viewpoint-to-viewpoint pins.**
 
-Built for **Google Pixel pan videos** (and any phone panning MP4/MOV clips) instead of stitched static panoramas — so clouds drift, light shimmers, and video quality stays crisp while 3D pins glide accurately across distant summits.
+Designed for **Google Pixel pan videos** (`.mp4`/`.mov`) and **geotagged hiking photos** (`.jpg`/`.webp`), running 100% client-side in your browser—locally on your phone via **Termux**, on desktop, or hosted on Cloud Run.
 
 ## Key Features
 
-- **Pixel MP4 GPS Auto-Extraction (100% client-side):** Parses ISO-6709 GPS coordinates (`©xyz` / `loci` / QuickTime `meta` atoms) directly from the MP4 `moov` header without uploading videos to any server.
-- **Optical Video-Pan Motion Tracking:** Tracks frame-to-frame horizontal and vertical camera rotation across sampled keyframes using normalized cross-correlation on terrain bands (ignoring moving sky/clouds), handling variable pan speeds or pauses.
-- **Real Elevation Data (DEM) & 360° Skyline Synthesis:** Loads public AWS/Mapzen Terrarium elevation PNG tiles (`z=11`) with a built-in Gran Canaria topographic DEM fallback, rendering 360° outer horizons and layered internal mountain ridges.
-- **Automatic DEM Skyline Alignment:** Extracts the mountain ridge boundary from your video frame via dynamic programming and slide-matches it against the 360° DEM horizon to estimate North heading and horizon pitch.
-- **Interactive Visual Calibration:**
-  - Drag the translucent green DEM ridge wireframe directly onto the mountains in the video.
-  - Click any known peak or other viewpoint directly on the video frame to lock calibration.
-  - Quick Pixel camera lens presets (`0.5× Ultrawide`, `1× Wide`, `2× Tele`).
-- **Viewpoint-to-Viewpoint Jumping + Line-of-Sight Check:** Every other uploaded video pan appears as a live 3D floating pin with distance, elevation delta, and DEM ridge-occlusion detection. Clicking a pin jumps to that video pan and seeks to the frame looking back toward where you came from.
-- **Built-in Gran Canaria Demo:** Explore four linked mountain viewpoints (*Roque Nublo*, *Pico de las Nieves*, *Roque Bentayga*, and *Cruz de Tejeda*) right away before dropping your own videos.
+- **3D Topo + Satellite Map (MapLibre GL + AWS Terrarium DEM):** Interactive 3D mountain terrain with a 1-click **Topo + Sat / Satellite / Topo** switcher, 3D/2D pitch toggle, live rotating camera FOV cone, and zero API keys required.
+- **Walking Trail Inference from Your Photos & Videos:** Sorts your geotagged photos and Pixel pan videos chronologically, loads OpenStreetMap hiking trails (`highway=path | footway | track | bridleway | steps`) via Overpass API (with a built-in Gran Canaria *Sendero* fallback network), and runs elevation-weighted A* pathfinding to infer the trail you walked.
+- **Distance Walked & Total Vertical Traversed:** Samples DEM elevation every ~30 m along the inferred trail with noise-filtered hysteresis smoothing to compute **3D walking distance**, **total vertical distance traversed (↑ + ↓)**, **ascent**, **descent**, and an interactive **Elevation Profile** synced to the 3D map.
+- **Zero-Backend Pixel MP4 & JPEG EXIF Parsing:** Reads ISO-6709 GPS coordinates (`©xyz` / `loci` / `meta`) from MP4 headers and GPS, altitude, timestamp, compass bearing (`GPSImgDirection`), and 35mm focal-length FOV from JPEG EXIF headers directly in the browser.
+- **Optical Video-Pan Tracking & Automatic DEM Skyline Alignment:** Tracks frame-to-frame pan rotation across variable-speed Pixel pan videos and matches mountain ridges against a 360° DEM horizon profile so floating pins lock onto every other stop along your walk and surrounding summits.
+- **Viewpoint-to-Viewpoint Jumping + Line-of-Sight Check:** Click any numbered stop on the 3D map, elevation profile, or inside a photo/video to jump straight to that capture (video pans automatically seek to look back toward where you came from).
 
-## Getting Started
+## Running Locally (Desktop or Android Termux)
 
 ```bash
+# In Termux on Android:
+# pkg update && pkg install git nodejs
+
+git clone https://github.com/FlippRipp/peakpan.git
+cd peakpan
 npm install
-npm run dev
+npm run build && npm start   # serves on http://localhost:8080
 ```
 
-Run tests and production typecheck/build:
+For local development with hot reload, tests, and lint:
 
 ```bash
+npm run dev
 npm test
-npm run build
+npm run lint
 ```
 
 ## Architecture
 
 | Module | Purpose |
 | :--- | :--- |
-| `src/engine/geo.ts` | WGS84 → ENU conversion, Earth curvature & atmospheric refraction, full yaw/pitch/roll rectilinear pinhole projection, and single-point landmark calibration solver |
-| `src/engine/mp4Metadata.ts` | Streaming ISO-BMFF/QuickTime box parser extracting Pixel `©xyz` GPS coordinates, duration, and creation timestamps |
-| `src/engine/dem.ts` | AWS Terrarium DEM PNG tile decoder, Gran Canaria procedural DEM fallback, 360° horizon & multi-layer ridge raycaster, line-of-sight visibility check, and OpenStreetMap peak lookup |
-| `src/engine/motionTracker.ts` | Multi-frame normalized cross-correlation pan motion tracker producing `(deltaYaw, deltaPitch)` keyframes |
-| `src/engine/skylineMatcher.ts` | Dynamic-programming mountain skyline extractor and robust trimmed-L1 360° DEM horizon matcher |
-| `src/components/VideoPanViewport.tsx` | Full-bleed video/DEM viewport with drag-to-scrub, drag-to-align, wireframe overlay, and floating 3D pins |
+| `src/engine/trailRouter.ts` | OpenStreetMap Overpass walking-trail fetcher, Gran Canaria *Sendero* fallback network, elevation-weighted A* route reconstruction, and 3D distance / vertical gain & loss calculator |
+| `src/engine/exifMetadata.ts` | Client-side JPEG EXIF binary parser extracting GPS, altitude, timestamp, compass bearing, and 35mm focal length → FOV |
+| `src/engine/mp4Metadata.ts` | Streaming ISO-BMFF/QuickTime box parser extracting Pixel `©xyz` GPS coordinates, duration, and timestamps |
+| `src/engine/dem.ts` | AWS Terrarium DEM PNG tile decoder, Gran Canaria procedural DEM fallback, 360° horizon & ridge synthesis, line-of-sight raycasting, and OSM peak lookup |
+| `src/engine/geo.ts` | WGS84 → ENU conversion, Earth curvature & refraction, full yaw/pitch/roll pinhole projection, and single-point landmark calibration |
+| `src/engine/motionTracker.ts` | Frame-to-frame normalized cross-correlation pan tracker producing `(deltaYaw, deltaPitch)` keyframes |
+| `src/engine/skylineMatcher.ts` | Dynamic-programming mountain skyline extractor and robust 360° DEM horizon matcher |
+| `src/components/HikeMap3D.tsx` | MapLibre GL 3D terrain map with **Topo + Sat / Satellite / Topo** switcher, glowing inferred route, clickable stops, and live camera FOV cone |
+| `src/components/ElevationProfile.tsx` | Hike telemetry bar (Distance Walked, Total Vertical, Ascent, Descent, High Point) and interactive elevation profile chart |
+| `src/components/VideoPanViewport.tsx` | Full-bleed video/photo/DEM viewport with drag-to-scrub, drag-to-align, ridge wireframe overlay, and floating 3D pins |

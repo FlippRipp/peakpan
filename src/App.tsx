@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Columns2,
   Compass,
+  Eye,
   Layers,
+  Map as MapIcon,
   MapPin,
   Mountain,
   Pause,
@@ -10,12 +13,16 @@ import {
   Upload,
 } from 'lucide-react';
 import type {
+  ElevationSample,
   HorizonProfile,
+  MapLayerStyle,
   Peak,
   ProjectedPin,
   SkylineMatchResult,
+  TrailGraph,
   VideoCalibration,
   Viewpoint,
+  WorkspaceView,
 } from './types';
 import { GRAN_CANARIA_DEMO_VIEWPOINTS } from './demo/granCanariaDemo';
 import {
@@ -36,8 +43,14 @@ import {
   solveSinglePointCalibration,
 } from './engine/geo';
 import { extractMp4Metadata } from './engine/mp4Metadata';
+import { extractPhotoExif } from './engine/exifMetadata';
 import { trackVideoPanMotion } from './engine/motionTracker';
 import { extractSkylineFromImageData, matchSkylineToHorizon } from './engine/skylineMatcher';
+import {
+  createGranCanariaDemoTrailGraph,
+  fetchOsmTrailGraph,
+  reconstructHikeRoute,
+} from './engine/trailRouter';
 import { CompassTape } from './components/CompassTape';
 import { TopoMinimap } from './components/TopoMinimap';
 import {
@@ -46,6 +59,8 @@ import {
   type VideoPanViewportHandle,
 } from './components/VideoPanViewport';
 import { ControlDrawer, type DrawerTab } from './components/ControlDrawer';
+import { HikeMap3D } from './components/HikeMap3D';
+import { ElevationProfile } from './components/ElevationProfile';
 
 const PLAYBACK_SPEEDS = [0.25, 0.5, 1, 1.5];
 
@@ -77,6 +92,15 @@ function probeVideoDimensions(url: string): Promise<{ duration: number; width: n
   });
 }
 
+function probeImageDimensions(url: string): Promise<{ width: number; height: number }> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => resolve({ width: img.naturalWidth || 4000, height: img.naturalHeight || 3000 });
+    img.onerror = () => resolve({ width: 4000, height: 3000 });
+    img.src = url;
+  });
+}
+
 export default function App() {
   const viewportRef = useRef<VideoPanViewportHandle | null>(null);
 
@@ -84,9 +108,17 @@ export default function App() {
   const [activeId, setActiveId] = useState<string>(GRAN_CANARIA_DEMO_VIEWPOINTS[0].id);
   const [peaks, setPeaks] = useState<Peak[]>(GRAN_CANARIA_PEAKS);
 
+  // Workspace view: 'split' on wide desktop, 'route' on narrow mobile screens
+  const [workspaceView, setWorkspaceView] = useState<WorkspaceView>(() =>
+    typeof window !== 'undefined' && window.innerWidth >= 1060 ? 'split' : 'route'
+  );
+  const [mapStyle, setMapStyle] = useState<MapLayerStyle>('hybrid');
+  const [snapToTrails, setSnapToTrails] = useState<boolean>(true);
+  const [hoveredSample, setHoveredSample] = useState<ElevationSample | null>(null);
+
   const [currentTime, setCurrentTime] = useState<number>(4.8);
   const [isPlaying, setIsPlaying] = useState<boolean>(true);
-  const [speedIdx, setSpeedIdx] = useState<number>(1); // 0.5x gentle cinematic mountain pan
+  const [speedIdx, setSpeedIdx] = useState<number>(1); // 0.5x gentle cinematic pan
   const [aspectRatio, setAspectRatio] = useState<number>(16 / 9);
 
   const [showDemOverlay, setShowDemOverlay] = useState<boolean>(true);
@@ -100,6 +132,7 @@ export default function App() {
 
   const [demField, setDemField] = useState<ElevationField>(() => createGranCanariaSyntheticDem());
   const [demStatus, setDemStatus] = useState<'terrarium' | 'synthetic-gc' | 'loading'>('synthetic-gc');
+  const [trailGraph, setTrailGraph] = useState<TrailGraph>(() => createGranCanariaDemoTrailGraph());
   const [trackingProgress, setTrackingProgress] = useState<number | null>(null);
   const [lastSkylineResult, setLastSkylineResult] = useState<SkylineMatchResult | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -132,6 +165,35 @@ export default function App() {
     };
   }, [activeLat, activeLon]);
 
+  // Fetch OpenStreetMap walking trails whenever hike stops change
+  const stopSignature = useMemo(
+    () => viewpoints.map((v) => `${v.id}:${v.location.lat.toFixed(4)},${v.location.lon.toFixed(4)}`).join('|'),
+    [viewpoints]
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    fetchOsmTrailGraph(viewpoints).then((graph) => {
+      if (!cancelled) setTrailGraph(graph);
+    });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stopSignature]);
+
+  // Reconstruct the guessed walking trail & compute 3D hike distance + vertical stats
+  const hikeRoute = useMemo(
+    () => reconstructHikeRoute(viewpoints, trailGraph, demField, { snapToTrails }),
+    [viewpoints, trailGraph, demField, snapToTrails]
+  );
+
+  const stopNumberById = useMemo(() => {
+    const m = new Map<string, number>();
+    hikeRoute.orderedViewpointIds.forEach((id, idx) => m.set(id, idx + 1));
+    return m;
+  }, [hikeRoute.orderedViewpointIds]);
+
   // Compute 360-degree DEM horizon & layered ridges whenever active viewpoint or DEM changes
   const horizonProfile: HorizonProfile = useMemo(() => {
     return computeHorizonProfile(demField, activeViewpoint.location, activeViewpoint.cameraHeightM, {
@@ -140,19 +202,26 @@ export default function App() {
     });
   }, [demField, activeViewpoint.location, activeViewpoint.cameraHeightM]);
 
-  // Evaluate live 3D camera pose at current video timestamp
-  const currentPose = useMemo(
-    () =>
-      evaluateCameraPose(
-        activeViewpoint.calibration,
-        currentTime,
-        activeViewpoint.durationSec,
-        aspectRatio
-      ),
-    [activeViewpoint.calibration, activeViewpoint.durationSec, currentTime, aspectRatio]
-  );
+  // Evaluate live 3D camera pose at current video timestamp (fixed yaw for still photos)
+  const currentPose = useMemo(() => {
+    if (activeViewpoint.source === 'photo') {
+      return {
+        yawDeg: normalizeAngle360(activeViewpoint.calibration.startYawDeg),
+        pitchDeg: activeViewpoint.calibration.basePitchDeg,
+        rollDeg: activeViewpoint.calibration.rollDeg,
+        hfovDeg: activeViewpoint.calibration.hfovDeg,
+        aspectRatio,
+      };
+    }
+    return evaluateCameraPose(
+      activeViewpoint.calibration,
+      currentTime,
+      activeViewpoint.durationSec,
+      aspectRatio
+    );
+  }, [activeViewpoint.source, activeViewpoint.calibration, activeViewpoint.durationSec, currentTime, aspectRatio]);
 
-  // Precompute look angles + DEM line-of-sight visibility for all other viewpoints
+  // Precompute look angles + DEM line-of-sight visibility for all other stops along the walk
   const viewpointLookups = useMemo(() => {
     const observerOrigin = {
       ...activeViewpoint.location,
@@ -173,7 +242,7 @@ export default function App() {
       });
   }, [viewpoints, activeViewpoint, demField]);
 
-  // Project other viewpoints into live 2D screen coordinates
+  // Project other stops into live 2D screen coordinates
   const viewpointPins: ProjectedPin[] = useMemo(() => {
     return viewpointLookups.map(({ vp, angles, los }) => {
       const proj = projectDirectionToScreen(angles.azimuthDeg, angles.elevationDeg, currentPose);
@@ -182,6 +251,7 @@ export default function App() {
         kind: 'viewpoint',
         label: vp.name,
         subtitle: vp.subtitle,
+        stopNumber: stopNumberById.get(vp.id),
         azimuthDeg: angles.azimuthDeg,
         elevationDeg: angles.elevationDeg,
         distanceM: angles.horizontalDistanceM,
@@ -195,9 +265,9 @@ export default function App() {
         targetViewpointId: vp.id,
       };
     });
-  }, [viewpointLookups, currentPose]);
+  }, [viewpointLookups, currentPose, stopNumberById]);
 
-  // Precompute look angles + DEM visibility for surrounding peaks (excluding peaks colocated with viewpoints)
+  // Precompute look angles + DEM visibility for surrounding peaks
   const peakLookups = useMemo(() => {
     const observerOrigin = {
       ...activeViewpoint.location,
@@ -211,7 +281,6 @@ export default function App() {
       })
       .filter(({ peak, angles }) => {
         if (angles.horizontalDistanceM < 350) return false;
-        // Avoid duplicate label right on top of a viewpoint pin
         const overlapsVp = viewpoints.some((vp) => {
           const d = computeLookAngles(vp.location, peak.location).horizontalDistanceM;
           return d < 180;
@@ -264,96 +333,154 @@ export default function App() {
     );
   }, []);
 
-  // Jump from current viewpoint to another viewpoint — auto-seek to look back toward origin!
+  // Jump from current viewpoint to another viewpoint — auto-seek video to look back toward origin!
   const handleJumpToViewpoint = useCallback(
-    (targetId: string) => {
+    (targetId: string, openViewer = false) => {
       const target = viewpoints.find((v) => v.id === targetId);
       if (!target) return;
 
-      const backLook = computeLookAngles(target.location, activeViewpoint.location);
-      const bestTime = findBestTimeForAzimuth(
-        target.calibration,
-        target.durationSec,
-        backLook.azimuthDeg
-      );
+      if (target.source !== 'photo') {
+        const backLook = computeLookAngles(target.location, activeViewpoint.location);
+        const bestTime = findBestTimeForAzimuth(
+          target.calibration,
+          target.durationSec,
+          backLook.azimuthDeg
+        );
+        setCurrentTime(bestTime);
+      } else {
+        setCurrentTime(0);
+        setIsPlaying(false);
+      }
 
       setActiveId(target.id);
-      setCurrentTime(bestTime);
       setInteractionMode('scrub');
       setLastSkylineResult(null);
-      setStatusMessage(
-        `Jumped to ${target.name} · seeking to ${Math.round(backLook.azimuthDeg)}° looking back toward ${activeViewpoint.name}`
-      );
+
+      if (openViewer && workspaceView === 'route') {
+        setWorkspaceView(window.innerWidth >= 1060 ? 'split' : 'viewer');
+      }
+      setStatusMessage(`Viewing #${stopNumberById.get(target.id) ?? ''} ${target.name}`);
     },
-    [viewpoints, activeViewpoint]
+    [viewpoints, activeViewpoint, workspaceView, stopNumberById]
   );
 
-  // Import real Google Pixel MP4/MOV video pans
+  // Import BOTH Google Pixel MP4/MOV videos AND geotagged JPEG/WebP photos!
   const handleImportFiles = useCallback(
     async (files: FileList | File[]) => {
-      const list = Array.from(files).filter((f) => f.type.startsWith('video/') || /\.(mp4|mov|m4v|webm)$/i.test(f.name));
+      const list = Array.from(files).filter(
+        (f) =>
+          f.type.startsWith('video/') ||
+          f.type.startsWith('image/') ||
+          /\.(mp4|mov|m4v|webm|jpe?g|webp|png)$/i.test(f.name)
+      );
       if (list.length === 0) {
-        setStatusMessage('Please select MP4 or MOV video files.');
+        setStatusMessage('Please select Pixel .mp4/.mov videos or .jpg/.webp photos.');
         return;
       }
 
-      setStatusMessage(`Reading metadata from ${list.length} video file${list.length > 1 ? 's' : ''}…`);
+      setStatusMessage(`Extracting GPS & EXIF metadata from ${list.length} file${list.length > 1 ? 's' : ''}…`);
       const added: Viewpoint[] = [];
 
       for (const file of list) {
-        const videoUrl = URL.createObjectURL(file);
-        const [meta, dims] = await Promise.all([
-          extractMp4Metadata(file).catch(() => ({} as Awaited<ReturnType<typeof extractMp4Metadata>>)),
-          probeVideoDimensions(videoUrl),
-        ]);
-
+        const isVideo = file.type.startsWith('video/') || /\.(mp4|mov|m4v|webm)$/i.test(file.name);
+        const objectUrl = URL.createObjectURL(file);
         const baseName = file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ');
-        const hasGps = Boolean(meta.location);
-        const loc = meta.location ?? {
-          // Default to Gran Canaria summit center so user can immediately tweak coordinates
-          lat: activeViewpoint.location.lat,
-          lon: activeViewpoint.location.lon,
-          alt: activeViewpoint.location.alt,
-        };
 
-        // If MP4 had lat/lon but alt=0, sample DEM elevation automatically!
-        if (hasGps && (!loc.alt || Math.abs(loc.alt) < 1)) {
-          const field = await loadElevationField(loc.lat, loc.lon, 11, 1);
-          loc.alt = Math.round(field.sampleElevation(loc.lat, loc.lon));
+        if (isVideo) {
+          const [meta, dims] = await Promise.all([
+            extractMp4Metadata(file).catch(() => ({} as Awaited<ReturnType<typeof extractMp4Metadata>>)),
+            probeVideoDimensions(objectUrl),
+          ]);
+
+          const hasGps = Boolean(meta.location);
+          const loc = meta.location ?? { ...activeViewpoint.location };
+
+          if (hasGps && (!loc.alt || Math.abs(loc.alt) < 1)) {
+            const field = await loadElevationField(loc.lat, loc.lon, 11, 1);
+            loc.alt = Math.round(field.sampleElevation(loc.lat, loc.lon));
+          }
+
+          added.push({
+            id: `vp-vid-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            name: baseName,
+            subtitle: hasGps ? 'Pixel Video · GPS extracted' : 'Video Pan · set GPS in Peaks tab',
+            location: loc,
+            cameraHeightM: 1.7,
+            source: 'video',
+            videoUrl: objectUrl,
+            fileName: file.name,
+            durationSec: meta.durationSec && meta.durationSec > 0 ? meta.durationSec : dims.duration,
+            width: dims.width,
+            height: dims.height,
+            recordedAt: meta.creationTime ?? new Date(file.lastModified).toISOString(),
+            gpsSource: hasGps ? 'mp4-metadata' : 'manual',
+            motionTracked: false,
+            calibration: {
+              startYawDeg: 0,
+              basePitchDeg: 0,
+              rollDeg: 0,
+              hfovDeg: 67,
+              panRateScale: 1,
+              linearSweepDeg: 140,
+              keyframes: [],
+              calibratedBy: 'default',
+            },
+          });
+        } else {
+          const [exif, dims] = await Promise.all([
+            extractPhotoExif(file).catch(() => ({} as Awaited<ReturnType<typeof extractPhotoExif>>)),
+            probeImageDimensions(objectUrl),
+          ]);
+
+          const hasGps = Boolean(exif.location);
+          const loc = exif.location ?? { ...activeViewpoint.location };
+
+          if (hasGps && (!loc.alt || Math.abs(loc.alt) < 1)) {
+            const field = await loadElevationField(loc.lat, loc.lon, 11, 1);
+            loc.alt = Math.round(field.sampleElevation(loc.lat, loc.lon));
+          }
+
+          added.push({
+            id: `vp-img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            name: baseName,
+            subtitle: hasGps
+              ? `Photo${exif.headingDeg !== undefined ? ` · Compass ${Math.round(exif.headingDeg)}°` : ' · EXIF GPS'}`
+              : 'Photo · set GPS in Peaks tab',
+            location: loc,
+            cameraHeightM: 1.7,
+            source: 'photo',
+            imageUrl: objectUrl,
+            fileName: file.name,
+            durationSec: 1,
+            width: dims.width,
+            height: dims.height,
+            recordedAt: exif.creationTime ?? new Date(file.lastModified).toISOString(),
+            gpsSource: hasGps ? 'exif-metadata' : 'manual',
+            motionTracked: true,
+            calibration: {
+              startYawDeg: exif.headingDeg ?? 0,
+              basePitchDeg: 0,
+              rollDeg: 0,
+              hfovDeg: exif.hfovDeg ?? 67,
+              panRateScale: 1,
+              linearSweepDeg: 0,
+              keyframes: [],
+              calibratedBy: exif.headingDeg !== undefined ? 'exif-compass' : 'default',
+            },
+          });
         }
-
-        const newVp: Viewpoint = {
-          id: `vp-user-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          name: baseName,
-          subtitle: hasGps
-            ? `Pixel MP4 · GPS auto-extracted`
-            : `Video Pan · set GPS in Peaks tab`,
-          location: loc,
-          cameraHeightM: 1.7,
-          source: 'video',
-          videoUrl,
-          fileName: file.name,
-          durationSec: meta.durationSec && meta.durationSec > 0 ? meta.durationSec : dims.duration,
-          width: dims.width,
-          height: dims.height,
-          recordedAt: meta.creationTime ?? new Date(file.lastModified).toISOString(),
-          gpsSource: hasGps ? 'mp4-metadata' : 'manual',
-          motionTracked: false,
-          calibration: {
-            startYawDeg: 0,
-            basePitchDeg: 0,
-            rollDeg: 0,
-            hfovDeg: 67, // Pixel 1x standard video HFOV
-            panRateScale: 1,
-            linearSweepDeg: 140,
-            keyframes: [],
-            calibratedBy: 'default',
-          },
-        };
-        added.push(newVp);
       }
 
-      setViewpoints((prev) => [...added, ...prev]);
+      // If user drops 2+ geotagged files of their own hike, replace demo stops cleanly so the route is purely their hike!
+      const userGeotagged = added.filter((v) => v.gpsSource === 'mp4-metadata' || v.gpsSource === 'exif-metadata');
+      setViewpoints((prev) => {
+        const onlyDemos = prev.every((v) => v.source === 'demo');
+        if (onlyDemos && userGeotagged.length >= 2) {
+          return added;
+        }
+        return [...added, ...prev];
+      });
+
       setActiveId(added[0].id);
       setCurrentTime(0);
       setIsPlaying(false);
@@ -361,11 +488,10 @@ export default function App() {
       setDrawerOpen(true);
       setDrawerTab('calibrate');
 
-      const gpsCount = added.filter((v) => v.gpsSource === 'mp4-metadata').length;
       setStatusMessage(
-        gpsCount > 0
-          ? `Imported ${added.length} video${added.length > 1 ? 's' : ''} (${gpsCount} with Pixel GPS extracted!). Run Track Optical Pan Curve or Auto-Align Skyline below.`
-          : `Imported ${added.length} video${added.length > 1 ? 's' : ''}. No GPS atom found in MP4 header—enter coordinates in the Peaks tab, then align to the DEM skyline.`
+        userGeotagged.length > 0
+          ? `Imported ${added.length} stop${added.length > 1 ? 's' : ''} (${userGeotagged.length} geotagged). Route updated on 3D map — align skyline or click stops along the trail.`
+          : `Imported ${added.length} file${added.length > 1 ? 's' : ''} without embedded GPS. Enter coordinates in the Peaks tab to plot them on the trail.`
       );
     },
     [activeViewpoint.location]
@@ -387,7 +513,7 @@ export default function App() {
       });
       handleUpdateViewpoint(activeViewpoint.id, { motionTracked: true });
       setStatusMessage(
-        `Tracked ${res.keyframes.length} keyframes · detected ${res.totalSweepDeg > 0 ? '+' : ''}${res.totalSweepDeg.toFixed(1)}° pan sweep (max pitch shift ${res.maxPitchDeltaDeg.toFixed(1)}°).`
+        `Tracked ${res.keyframes.length} keyframes · detected ${res.totalSweepDeg > 0 ? '+' : ''}${res.totalSweepDeg.toFixed(1)}° pan sweep.`
       );
     } catch (err) {
       setStatusMessage(`Motion tracking failed: ${err instanceof Error ? err.message : 'Unknown error'}`);
@@ -396,11 +522,11 @@ export default function App() {
     }
   }, [activeViewpoint, handleUpdateCalibration, handleUpdateViewpoint]);
 
-  // Run automatic DEM skyline alignment on the current video/demo frame
+  // Run automatic DEM skyline alignment on the current video/photo/demo frame
   const handleRunAutoSkyline = useCallback(() => {
     const img = viewportRef.current?.captureFrameImageData(320);
     if (!img) {
-      setStatusMessage('Could not capture current video frame for skyline matching.');
+      setStatusMessage('Switch to Split or Peak Viewer so the current frame is visible for skyline matching.');
       return;
     }
 
@@ -424,7 +550,7 @@ export default function App() {
     });
     setShowDemOverlay(true);
     setStatusMessage(
-      `Skyline aligned (${Math.round(match.confidence * 100)}% confidence, ${match.meanErrorDeg.toFixed(2)}° avg ridge error). Drag the green contour to fine-tune if needed.`
+      `Skyline aligned (${Math.round(match.confidence * 100)}% confidence, ${match.meanErrorDeg.toFixed(2)}° avg ridge error). Drag the green contour to fine-tune.`
     );
   }, [activeViewpoint, currentPose, horizonProfile, aspectRatio, handleUpdateCalibration]);
 
@@ -474,9 +600,7 @@ export default function App() {
       handleUpdateCalibration(activeViewpoint.id, patch);
       setInteractionMode('scrub');
       setShowDemOverlay(true);
-      setStatusMessage(
-        `Locked ${landmarkTargetInfo.name} (${targetAngles.azimuthDeg.toFixed(1)}°) to clicked pixel!`
-      );
+      setStatusMessage(`Locked ${landmarkTargetInfo.name} (${targetAngles.azimuthDeg.toFixed(1)}°) to clicked pixel!`);
     },
     [landmarkTargetInfo, activeViewpoint, currentPose, handleUpdateCalibration]
   );
@@ -484,18 +608,18 @@ export default function App() {
   // Export & Import JSON calibration tour
   const handleExportProject = useCallback(() => {
     const payload = {
-      version: 1,
+      version: 2,
       exportedAt: new Date().toISOString(),
-      viewpoints: viewpoints.map((vp) => ({ ...vp, videoUrl: undefined })),
+      viewpoints: viewpoints.map((vp) => ({ ...vp, videoUrl: undefined, imageUrl: undefined })),
     };
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'peakpan-tour.json';
+    a.download = 'peakpan-hike.json';
     a.click();
     URL.revokeObjectURL(url);
-    setStatusMessage('Exported calibrated viewpoint metadata to peakpan-tour.json');
+    setStatusMessage('Exported calibrated hike metadata to peakpan-hike.json');
   }, [viewpoints]);
 
   const handleImportProjectJson = useCallback(async (file: File) => {
@@ -506,16 +630,21 @@ export default function App() {
         throw new Error('No viewpoints array found');
       }
       setViewpoints((prev) => {
-        // Re-link any already-loaded local video URLs by matching fileName
-        const byName = new Map(prev.filter((v) => v.fileName && v.videoUrl).map((v) => [v.fileName!, v.videoUrl!]));
-        return parsed.viewpoints!.map((vp) => ({
-          ...vp,
-          videoUrl: vp.fileName ? byName.get(vp.fileName) : vp.videoUrl,
-          source: vp.fileName && byName.has(vp.fileName) ? 'video' : vp.source === 'video' ? 'demo' : 'demo',
-        }));
+        const byVid = new Map(prev.filter((v) => v.fileName && v.videoUrl).map((v) => [v.fileName!, v.videoUrl!]));
+        const byImg = new Map(prev.filter((v) => v.fileName && v.imageUrl).map((v) => [v.fileName!, v.imageUrl!]));
+        return parsed.viewpoints!.map((vp) => {
+          const vUrl = vp.fileName ? byVid.get(vp.fileName) : undefined;
+          const iUrl = vp.fileName ? byImg.get(vp.fileName) : undefined;
+          return {
+            ...vp,
+            videoUrl: vUrl,
+            imageUrl: iUrl,
+            source: vUrl ? 'video' : iUrl ? 'photo' : 'demo',
+          };
+        });
       });
       setActiveId(parsed.viewpoints[0].id);
-      setStatusMessage(`Loaded ${parsed.viewpoints.length} viewpoints from ${file.name}`);
+      setStatusMessage(`Loaded ${parsed.viewpoints.length} hike stops from ${file.name}`);
     } catch {
       setStatusMessage('Could not parse project JSON file.');
     }
@@ -527,6 +656,7 @@ export default function App() {
         if (prev.length <= 1) return prev;
         const target = prev.find((v) => v.id === id);
         if (target?.videoUrl) URL.revokeObjectURL(target.videoUrl);
+        if (target?.imageUrl) URL.revokeObjectURL(target.imageUrl);
         const next = prev.filter((v) => v.id !== id);
         if (id === activeId) {
           setActiveId(next[0].id);
@@ -544,13 +674,13 @@ export default function App() {
       if ((e.target as HTMLElement)?.tagName === 'INPUT' || (e.target as HTMLElement)?.tagName === 'SELECT') {
         return;
       }
-      if (e.code === 'Space') {
+      if (e.code === 'Space' && activeViewpoint.source !== 'photo') {
         e.preventDefault();
         setIsPlaying((p) => !p);
-      } else if (e.code === 'ArrowRight') {
+      } else if (e.code === 'ArrowRight' && activeViewpoint.source !== 'photo') {
         setIsPlaying(false);
         setCurrentTime((t) => Math.min(activeViewpoint.durationSec, t + 0.4));
-      } else if (e.code === 'ArrowLeft') {
+      } else if (e.code === 'ArrowLeft' && activeViewpoint.source !== 'photo') {
         setIsPlaying(false);
         setCurrentTime((t) => Math.max(0, t - 0.4));
       } else if (e.key.toLowerCase() === 'r') {
@@ -559,7 +689,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeViewpoint.durationSec]);
+  }, [activeViewpoint.durationSec, activeViewpoint.source]);
 
   const compassMarkers = useMemo(
     () =>
@@ -571,8 +701,14 @@ export default function App() {
     [viewpointLookups]
   );
 
+  const showRoutePane = workspaceView === 'route' || workspaceView === 'split';
+  const showViewerPane = workspaceView === 'viewer' || workspaceView === 'split';
+  const activeStopNum = stopNumberById.get(activeViewpoint.id);
+
   return (
-    <div className={`app-shell ${drawerOpen ? 'drawer-open' : ''}`}>
+    <div
+      className={`app-shell ${drawerOpen ? 'drawer-open' : ''} ${workspaceView === 'split' ? 'split-mode' : ''}`}
+    >
       <main className="app-main">
         <div className="viewport-column">
           <header className="top-bar">
@@ -581,7 +717,10 @@ export default function App() {
                 <Mountain size={17} />
               </div>
               <div className="brand-text">
-                <h1 className="brand-title">PeakPan · {activeViewpoint.name}</h1>
+                <h1 className="brand-title">
+                  PeakPan · {activeStopNum ? `#${activeStopNum} ` : ''}
+                  {activeViewpoint.name}
+                </h1>
                 <span className="brand-sub">
                   {Math.round(activeViewpoint.location.alt)} m · {activeViewpoint.location.lat.toFixed(4)}°N,{' '}
                   {Math.abs(activeViewpoint.location.lon).toFixed(4)}°W
@@ -589,43 +728,85 @@ export default function App() {
               </div>
             </div>
 
-            <CompassTape
-              yawDeg={currentPose.yawDeg}
-              hfovDeg={currentPose.hfovDeg}
-              viewpointMarkers={compassMarkers}
-            />
+            <div className="workspace-switcher" role="tablist" aria-label="Workspace layout">
+              <button
+                type="button"
+                id="btn-view-route"
+                role="tab"
+                aria-selected={workspaceView === 'route'}
+                className={`ws-btn ${workspaceView === 'route' ? 'active' : ''}`}
+                onClick={() => setWorkspaceView('route')}
+              >
+                <MapIcon size={14} />
+                <span>3D Route</span>
+              </button>
+              <button
+                type="button"
+                id="btn-view-split"
+                role="tab"
+                aria-selected={workspaceView === 'split'}
+                className={`ws-btn ${workspaceView === 'split' ? 'active' : ''}`}
+                onClick={() => setWorkspaceView('split')}
+              >
+                <Columns2 size={14} />
+                <span>Split</span>
+              </button>
+              <button
+                type="button"
+                id="btn-view-viewer"
+                role="tab"
+                aria-selected={workspaceView === 'viewer'}
+                className={`ws-btn ${workspaceView === 'viewer' ? 'active' : ''}`}
+                onClick={() => setWorkspaceView('viewer')}
+              >
+                <Eye size={14} />
+                <span>Peak Viewer</span>
+              </button>
+            </div>
+
+            {workspaceView === 'viewer' && (
+              <CompassTape
+                yawDeg={currentPose.yawDeg}
+                hfovDeg={currentPose.hfovDeg}
+                viewpointMarkers={compassMarkers}
+              />
+            )}
 
             <nav className="hud-actions" aria-label="Viewer overlays and tools">
-              <button
-                type="button"
-                id="btn-toggle-dem"
-                className={`hud-btn ${showDemOverlay ? 'active' : ''}`}
-                onClick={() => setShowDemOverlay((v) => !v)}
-                title="Toggle elevation DEM ridge wireframe (R)"
-              >
-                <Layers size={15} />
-                <span>DEM</span>
-              </button>
-              <button
-                type="button"
-                id="btn-toggle-peaks"
-                className={`hud-btn ${showPeakLabels ? 'active' : ''}`}
-                onClick={() => setShowPeakLabels((v) => !v)}
-                title="Toggle named mountain peak labels"
-              >
-                <Mountain size={15} />
-                <span>Peaks</span>
-              </button>
-              <button
-                type="button"
-                id="btn-toggle-pins"
-                className={`hud-btn ${showViewpointPins ? 'active' : ''}`}
-                onClick={() => setShowViewpointPins((v) => !v)}
-                title="Toggle viewpoint jump pins"
-              >
-                <MapPin size={15} />
-                <span>Pins</span>
-              </button>
+              {showViewerPane && (
+                <>
+                  <button
+                    type="button"
+                    id="btn-toggle-dem"
+                    className={`hud-btn ${showDemOverlay ? 'active' : ''}`}
+                    onClick={() => setShowDemOverlay((v) => !v)}
+                    title="Toggle elevation DEM ridge wireframe (R)"
+                  >
+                    <Layers size={15} />
+                    <span>DEM</span>
+                  </button>
+                  <button
+                    type="button"
+                    id="btn-toggle-peaks"
+                    className={`hud-btn ${showPeakLabels ? 'active' : ''}`}
+                    onClick={() => setShowPeakLabels((v) => !v)}
+                    title="Toggle named mountain peak labels"
+                  >
+                    <Mountain size={15} />
+                    <span>Peaks</span>
+                  </button>
+                  <button
+                    type="button"
+                    id="btn-toggle-pins"
+                    className={`hud-btn ${showViewpointPins ? 'active' : ''}`}
+                    onClick={() => setShowViewpointPins((v) => !v)}
+                    title="Toggle route stop jump pins"
+                  >
+                    <MapPin size={15} />
+                    <span>Pins</span>
+                  </button>
+                </>
+              )}
               <button
                 type="button"
                 id="btn-open-calibrate"
@@ -657,115 +838,155 @@ export default function App() {
             </nav>
           </header>
 
-          <VideoPanViewport
-            ref={viewportRef}
-            viewpoint={activeViewpoint}
-            pose={currentPose}
-            horizon={horizonProfile}
-            viewpointPins={viewpointPins}
-            peakPins={peakPins}
-            currentTime={currentTime}
-            isPlaying={isPlaying}
-            playbackRate={PLAYBACK_SPEEDS[speedIdx]}
-            showDemOverlay={showDemOverlay}
-            showPeakLabels={showPeakLabels}
-            showViewpointPins={showViewpointPins}
-            interactionMode={interactionMode}
-            landmarkTargetName={landmarkTargetInfo?.name}
-            onTimeUpdate={setCurrentTime}
-            onTogglePlay={setIsPlaying}
-            onAspectChange={setAspectRatio}
-            onJumpToViewpoint={handleJumpToViewpoint}
-            onAlignDrag={handleAlignDrag}
-            onLandmarkClick={handleLandmarkClick}
-            onCancelMode={() => setInteractionMode('scrub')}
-          />
+          <div className="workspace-panes">
+            {showRoutePane && (
+              <div className="route-pane">
+                <HikeMap3D
+                  viewpoints={viewpoints}
+                  activeViewpoint={activeViewpoint}
+                  peaks={peaks}
+                  trailGraph={trailGraph}
+                  hikeRoute={hikeRoute}
+                  yawDeg={currentPose.yawDeg}
+                  hfovDeg={currentPose.hfovDeg}
+                  mapStyle={mapStyle}
+                  snapToTrails={snapToTrails}
+                  hoveredSample={hoveredSample}
+                  onChangeMapStyle={setMapStyle}
+                  onToggleSnapToTrails={() => setSnapToTrails((v) => !v)}
+                  onSelectViewpoint={handleJumpToViewpoint}
+                />
 
-          {/* Bottom Floating Dock (Playback + Telemetry + Topo Radar Minimap) */}
-          <div className="bottom-dock">
-            <div className="player-bar">
-              <div className="player-controls-row">
-                <button
-                  type="button"
-                  id="btn-play-pause"
-                  className="play-btn"
-                  onClick={() => setIsPlaying((p) => !p)}
-                  aria-label={isPlaying ? 'Pause pan' : 'Play pan'}
-                >
-                  {isPlaying ? <Pause size={16} /> : <Play size={16} />}
-                </button>
+                <ElevationProfile
+                  hikeRoute={hikeRoute}
+                  activeViewpointId={activeViewpoint.id}
+                  onHoverSample={setHoveredSample}
+                  onSelectViewpoint={handleJumpToViewpoint}
+                />
+              </div>
+            )}
 
-                <div className="scrubber-wrap">
-                  <input
-                    id="video-scrubber"
-                    type="range"
-                    className="scrubber-input"
-                    min={0}
-                    max={activeViewpoint.durationSec}
-                    step={0.02}
-                    value={currentTime}
-                    onChange={(e) => {
-                      setIsPlaying(false);
-                      setCurrentTime(Number.parseFloat(e.target.value));
-                    }}
-                    aria-label="Scrub video pan timeline"
-                  />
-                  <div className="scrubber-ticks">
-                    <span>{formatTime(currentTime)}</span>
-                    <span>Drag video left/right to pan · click any orange pin to jump</span>
-                    <span>{formatTime(activeViewpoint.durationSec)}</span>
+            {showViewerPane && (
+              <div className="viewer-pane">
+                <VideoPanViewport
+                  ref={viewportRef}
+                  viewpoint={activeViewpoint}
+                  pose={currentPose}
+                  horizon={horizonProfile}
+                  viewpointPins={viewpointPins}
+                  peakPins={peakPins}
+                  currentTime={currentTime}
+                  isPlaying={isPlaying}
+                  playbackRate={PLAYBACK_SPEEDS[speedIdx]}
+                  showDemOverlay={showDemOverlay}
+                  showPeakLabels={showPeakLabels}
+                  showViewpointPins={showViewpointPins}
+                  interactionMode={interactionMode}
+                  landmarkTargetName={landmarkTargetInfo?.name}
+                  onTimeUpdate={setCurrentTime}
+                  onTogglePlay={setIsPlaying}
+                  onAspectChange={setAspectRatio}
+                  onJumpToViewpoint={handleJumpToViewpoint}
+                  onAlignDrag={handleAlignDrag}
+                  onLandmarkClick={handleLandmarkClick}
+                  onCancelMode={() => setInteractionMode('scrub')}
+                />
+
+                <div className="bottom-dock">
+                  <div className="player-bar">
+                    {activeViewpoint.source !== 'photo' ? (
+                      <div className="player-controls-row">
+                        <button
+                          type="button"
+                          id="btn-play-pause"
+                          className="play-btn"
+                          onClick={() => setIsPlaying((p) => !p)}
+                          aria-label={isPlaying ? 'Pause pan' : 'Play pan'}
+                        >
+                          {isPlaying ? <Pause size={16} /> : <Play size={16} />}
+                        </button>
+
+                        <div className="scrubber-wrap">
+                          <input
+                            id="video-scrubber"
+                            type="range"
+                            className="scrubber-input"
+                            min={0}
+                            max={activeViewpoint.durationSec}
+                            step={0.02}
+                            value={currentTime}
+                            onChange={(e) => {
+                              setIsPlaying(false);
+                              setCurrentTime(Number.parseFloat(e.target.value));
+                            }}
+                            aria-label="Scrub video pan timeline"
+                          />
+                          <div className="scrubber-ticks">
+                            <span>{formatTime(currentTime)}</span>
+                            <span>Drag left/right to pan · click any stop pin to jump</span>
+                            <span>{formatTime(activeViewpoint.durationSec)}</span>
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          className="speed-pill"
+                          onClick={() => setSpeedIdx((i) => (i + 1) % PLAYBACK_SPEEDS.length)}
+                          title="Cycle pan playback speed"
+                        >
+                          {PLAYBACK_SPEEDS[speedIdx]}×
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="scrubber-ticks" style={{ paddingBottom: 2 }}>
+                        <span>Still Photo · Drag on image to align green DEM ridges to the mountains</span>
+                      </div>
+                    )}
+
+                    <div className="telemetry-strip">
+                      <div className="telemetry-group">
+                        <span>
+                          <Compass size={12} style={{ verticalAlign: '-1px', marginRight: 4 }} />
+                          HDG {currentPose.yawDeg.toFixed(1)}°
+                        </span>
+                        <span>PITCH {currentPose.pitchDeg >= 0 ? '+' : ''}{currentPose.pitchDeg.toFixed(1)}°</span>
+                        <span>FOV {currentPose.hfovDeg.toFixed(0)}°</span>
+                      </div>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <span className="telemetry-badge">
+                          {demStatus === 'terrarium'
+                            ? 'Live Terrarium DEM'
+                            : demStatus === 'loading'
+                              ? 'Fetching DEM…'
+                              : 'Gran Canaria DEM'}
+                        </span>
+                        <button
+                          type="button"
+                          className="speed-pill"
+                          onClick={() => {
+                            setDrawerTab('viewpoints');
+                            setDrawerOpen((o) => !o);
+                          }}
+                        >
+                          {viewpoints.length} Stops
+                        </button>
+                      </div>
+                    </div>
                   </div>
-                </div>
 
-                <button
-                  type="button"
-                  className="speed-pill"
-                  onClick={() => setSpeedIdx((i) => (i + 1) % PLAYBACK_SPEEDS.length)}
-                  title="Cycle pan playback speed"
-                >
-                  {PLAYBACK_SPEEDS[speedIdx]}×
-                </button>
-              </div>
-
-              <div className="telemetry-strip">
-                <div className="telemetry-group">
-                  <span>
-                    <Compass size={12} style={{ verticalAlign: '-1px', marginRight: 4 }} />
-                    HDG {currentPose.yawDeg.toFixed(1)}°
-                  </span>
-                  <span>PITCH {currentPose.pitchDeg >= 0 ? '+' : ''}{currentPose.pitchDeg.toFixed(1)}°</span>
-                  <span>FOV {currentPose.hfovDeg.toFixed(0)}°</span>
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <span className="telemetry-badge">
-                    {demStatus === 'terrarium'
-                      ? 'Live Terrarium DEM'
-                      : demStatus === 'loading'
-                        ? 'Fetching DEM…'
-                        : 'Gran Canaria DEM'}
-                  </span>
-                  <button
-                    type="button"
-                    className="speed-pill"
-                    onClick={() => {
-                      setDrawerTab('viewpoints');
-                      setDrawerOpen((o) => !o);
-                    }}
-                  >
-                    {viewpoints.length} Viewpoints
-                  </button>
+                  {workspaceView === 'viewer' && (
+                    <TopoMinimap
+                      viewpoints={viewpoints}
+                      activeViewpoint={activeViewpoint}
+                      peaks={peaks}
+                      yawDeg={currentPose.yawDeg}
+                      hfovDeg={currentPose.hfovDeg}
+                      onSelectViewpoint={handleJumpToViewpoint}
+                    />
+                  )}
                 </div>
               </div>
-            </div>
-
-            <TopoMinimap
-              viewpoints={viewpoints}
-              activeViewpoint={activeViewpoint}
-              peaks={peaks}
-              yawDeg={currentPose.yawDeg}
-              hfovDeg={currentPose.hfovDeg}
-              onSelectViewpoint={handleJumpToViewpoint}
-            />
+            )}
           </div>
         </div>
 

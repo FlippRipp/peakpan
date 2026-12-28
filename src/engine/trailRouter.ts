@@ -1,0 +1,685 @@
+import type {
+  ElevationSample,
+  HikeRoute,
+  HikeStats,
+  ReconstructedLeg,
+  RouteStopMarker,
+  TrailEdge,
+  TrailGraph,
+  TrailNode,
+  Viewpoint,
+} from '../types';
+import type { ElevationField } from './dem';
+import { EARTH_RADIUS_M } from './geo';
+
+const DEG2RAD = Math.PI / 180;
+
+export function haversineDistanceM(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const dLat = (lat2 - lat1) * DEG2RAD;
+  const dLon = (lon2 - lon1) * DEG2RAD;
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(lat1 * DEG2RAD) * Math.cos(lat2 * DEG2RAD) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  return 2 * EARTH_RADIUS_M * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+/**
+ * Built-in Gran Canaria Sendero hiking trail network covering the iconic summit circuit
+ * (Roque Nublo, Pico de las Nieves, Llanos de la Pez, Degollada Becerra, Cruz de Tejeda,
+ * Tejeda, and Roque Bentayga) so trail inference & 3D route rendering work instantly offline.
+ */
+export function createGranCanariaDemoTrailGraph(): TrailGraph {
+  const namedPolylines: Array<{
+    name: string;
+    ref: string;
+    highway: string;
+    coords: Array<[number, number]>; // [lat, lon]
+  }> = [
+    {
+      name: 'Sendero Roque Nublo – Llanos de la Pez',
+      ref: 'S-70',
+      highway: 'path',
+      coords: [
+        [27.9685, -15.6114], // Roque Nublo summit plateau
+        [27.9698, -15.6085], // Degollada de la Goleta approach
+        [27.9718, -15.6042], // Goleta trailhead
+        [27.9704, -15.5992], // Pine forest ridge
+        [27.9686, -15.5944], // Llanos de la Pez junction
+      ],
+    },
+    {
+      name: 'Camino Real Llanos de la Pez – Pico de las Nieves',
+      ref: 'S-50',
+      highway: 'path',
+      coords: [
+        [27.9686, -15.5944], // Llanos de la Pez junction
+        [27.9665, -15.5886], // Pine slope ascent
+        [27.9647, -15.5825], // Pozo ridge
+        [27.9632, -15.5768], // Summit switchback
+        [27.9619, -15.5718], // Pico de las Nieves
+      ],
+    },
+    {
+      name: 'Sendero de la Cumbre (Llanos de la Pez – Cruz de Tejeda)',
+      ref: 'GR-131',
+      highway: 'path',
+      coords: [
+        [27.9686, -15.5944], // Llanos de la Pez junction
+        [27.9762, -15.5918], // Campamento Garañón ridge
+        [27.9844, -15.5924], // Degollada Becerra mirador
+        [27.9922, -15.5946], // Caldera rim trail
+        [27.9994, -15.5978], // Parador ridge approach
+        [28.0063, -15.5997], // Cruz de Tejeda
+      ],
+    },
+    {
+      name: 'Sendero Cruz de Tejeda – Tejeda – Roque Bentayga',
+      ref: 'S-60',
+      highway: 'path',
+      coords: [
+        [28.0063, -15.5997], // Cruz de Tejeda
+        [28.0032, -15.6062], // Upper caldera descent
+        [27.9998, -15.6118], // El Rincón path
+        [27.9974, -15.6152], // Tejeda village
+        [27.9958, -15.6234], // Barranco de Tejeda crossing
+        [27.9942, -15.6316], // Cuevas del Rey climb
+        [27.9929, -15.6382], // Bentayga saddle
+        [27.9917, -15.6438], // Roque Bentayga
+      ],
+    },
+    {
+      name: 'Camino Roque Nublo – La Culata – Tejeda',
+      ref: 'S-65',
+      highway: 'footway',
+      coords: [
+        [27.9698, -15.6085], // Goleta fork
+        [27.9756, -15.6122], // La Culata terrace descent
+        [27.9825, -15.6138], // Culata village
+        [27.9896, -15.6148], // Almond groves
+        [27.9974, -15.6152], // Tejeda village
+      ],
+    },
+    {
+      name: 'Sendero Caldera Sur (Roque Bentayga – Roque Nublo)',
+      ref: 'S-68',
+      highway: 'path',
+      coords: [
+        [27.9917, -15.6438], // Roque Bentayga
+        [27.9852, -15.6374], // El Espinillo trail
+        [27.9794, -15.6292], // Ayacata upper rim
+        [27.9741, -15.6211], // Nublo west spur
+        [27.9685, -15.6114], // Roque Nublo
+      ],
+    },
+    {
+      name: 'Sendero Degollada Becerra – Pico de las Nieves',
+      ref: 'S-52',
+      highway: 'track',
+      coords: [
+        [27.9844, -15.5924], // Degollada Becerra
+        [27.9788, -15.5848], // High pine contour
+        [27.9712, -15.5782], // East flank track
+        [27.9619, -15.5718], // Pico de las Nieves
+      ],
+    },
+  ];
+
+  const nodes = new Map<string, TrailNode>();
+  const edges: TrailEdge[] = [];
+  const keyToId = new Map<string, string>();
+
+  const getOrCreateNode = (lat: number, lon: number): string => {
+    const key = `${lat.toFixed(5)},${lon.toFixed(5)}`;
+    const existing = keyToId.get(key);
+    if (existing) return existing;
+    const id = `gc-${nodes.size}`;
+    keyToId.set(key, id);
+    nodes.set(id, { id, lat, lon });
+    return id;
+  };
+
+  for (const poly of namedPolylines) {
+    for (let i = 0; i < poly.coords.length - 1; i++) {
+      const a = getOrCreateNode(poly.coords[i][0], poly.coords[i][1]);
+      const b = getOrCreateNode(poly.coords[i + 1][0], poly.coords[i + 1][1]);
+      edges.push({ from: a, to: b, highway: poly.highway, name: poly.name, ref: poly.ref });
+    }
+  }
+
+  return {
+    source: 'gc-sendero',
+    nodes,
+    edges,
+    polylines: namedPolylines,
+  };
+}
+
+/**
+ * Queries OpenStreetMap Overpass API for walking trails, footpaths, and mountain tracks
+ * around the bounding box of the user's hike stops. Falls back cleanly to Gran Canaria
+ * demo trails when offline or when Overpass is unreachable.
+ */
+export async function fetchOsmTrailGraph(viewpoints: Viewpoint[]): Promise<TrailGraph> {
+  const demoFallback = createGranCanariaDemoTrailGraph();
+  if (viewpoints.length < 2) return demoFallback;
+
+  let minLat = Infinity;
+  let maxLat = -Infinity;
+  let minLon = Infinity;
+  let maxLon = -Infinity;
+
+  for (const vp of viewpoints) {
+    minLat = Math.min(minLat, vp.location.lat);
+    maxLat = Math.max(maxLat, vp.location.lat);
+    minLon = Math.min(minLon, vp.location.lon);
+    maxLon = Math.max(maxLon, vp.location.lon);
+  }
+
+  // Cap bounding box to reasonable hiking span (~35 km) so Overpass responds quickly
+  const spanLat = maxLat - minLat;
+  const spanLon = maxLon - minLon;
+  if (spanLat > 0.35 || spanLon > 0.35) {
+    return demoFallback;
+  }
+
+  const pad = 0.015; // ~1.6 km margin around stops
+  const bbox = `${(minLat - pad).toFixed(4)},${(minLon - pad).toFixed(4)},${(maxLat + pad).toFixed(4)},${(maxLon + pad).toFixed(4)}`;
+
+  // Include trailhead connector roads (tertiary/secondary/residential) with higher cost so trails separated by a road crossing stay connected
+  const query = `[out:json][timeout:10];(way["highway"~"^(path|footway|track|bridleway|steps|pedestrian|unclassified|service|residential|living_street|tertiary|secondary)$"](${bbox}););(._;>;);out body;`;
+
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 7500);
+    const res = await fetch('https://overpass-api.de/api/interpreter', {
+      method: 'POST',
+      body: query,
+      signal: controller.signal,
+    });
+    clearTimeout(timer);
+
+    if (!res.ok) return demoFallback;
+
+    const data = (await res.json()) as {
+      elements?: Array<{
+        type: 'node' | 'way';
+        id: number;
+        lat?: number;
+        lon?: number;
+        nodes?: number[];
+        tags?: Record<string, string>;
+      }>;
+    };
+
+    const nodes = new Map<string, TrailNode>();
+    const edges: TrailEdge[] = [];
+    const polylines: TrailGraph['polylines'] = [];
+
+    for (const el of data.elements ?? []) {
+      if (el.type === 'node' && typeof el.lat === 'number' && typeof el.lon === 'number') {
+        const id = `osm-${el.id}`;
+        nodes.set(id, { id, lat: el.lat, lon: el.lon });
+      }
+    }
+
+    for (const el of data.elements ?? []) {
+      if (el.type === 'way' && Array.isArray(el.nodes) && el.nodes.length >= 2) {
+        const highway = el.tags?.highway ?? 'path';
+        const name = el.tags?.name;
+        const ref = el.tags?.ref;
+        const coords: Array<[number, number]> = [];
+
+        for (let i = 0; i < el.nodes.length; i++) {
+          const nid = `osm-${el.nodes[i]}`;
+          const node = nodes.get(nid);
+          if (node) coords.push([node.lat, node.lon]);
+          if (i < el.nodes.length - 1) {
+            const nextId = `osm-${el.nodes[i + 1]}`;
+            if (nodes.has(nid) && nodes.has(nextId)) {
+              edges.push({ from: nid, to: nextId, highway, name, ref });
+            }
+          }
+        }
+        if (coords.length >= 2) {
+          polylines.push({ name, ref, highway, coords });
+        }
+      }
+    }
+
+    if (edges.length < 4) return demoFallback;
+    return { source: 'osm', nodes, edges, polylines };
+  } catch {
+    return demoFallback;
+  }
+}
+
+function highwayCostMultiplier(highway: string): number {
+  switch (highway) {
+    case 'path':
+    case 'footway':
+    case 'steps':
+      return 1.0; // strongly prefer true mountain hiking trails
+    case 'bridleway':
+    case 'track':
+      return 1.08;
+    case 'pedestrian':
+      return 1.2;
+    case 'unclassified':
+    case 'service':
+    case 'residential':
+    case 'living_street':
+      return 1.55;
+    default:
+      return 1.9; // allow crossing/linking via tertiary/secondary mountain roads only when needed
+  }
+}
+
+interface AdjEdge {
+  to: string;
+  cost: number;
+  distM: number;
+  name?: string;
+}
+
+/**
+ * Finds the largest connected component in the trail graph so stops never snap
+ * to isolated 2-node viewpoint stubs disconnected from the hiking network.
+ */
+function findMainComponent(adj: Map<string, AdjEdge[]>): Set<string> {
+  const visited = new Set<string>();
+  let largest = new Set<string>();
+
+  for (const startId of adj.keys()) {
+    if (visited.has(startId)) continue;
+    const comp = new Set<string>();
+    const queue = [startId];
+    visited.add(startId);
+    comp.add(startId);
+
+    for (let head = 0; head < queue.length; head++) {
+      const cur = queue[head];
+      for (const edge of adj.get(cur) ?? []) {
+        if (!visited.has(edge.to)) {
+          visited.add(edge.to);
+          comp.add(edge.to);
+          queue.push(edge.to);
+        }
+      }
+    }
+
+    if (comp.size > largest.size) {
+      largest = comp;
+    }
+  }
+  return largest;
+}
+
+function findNearestNode(
+  graph: TrailGraph,
+  allowedNodes: Set<string>,
+  lat: number,
+  lon: number,
+  maxSnapM: number
+): { id: string; distM: number } | null {
+  let bestId: string | null = null;
+  let bestDist = Infinity;
+
+  for (const id of allowedNodes) {
+    const node = graph.nodes.get(id);
+    if (!node) continue;
+    const d = haversineDistanceM(lat, lon, node.lat, node.lon);
+    if (d < bestDist) {
+      bestDist = d;
+      bestId = id;
+    }
+  }
+
+  if (!bestId || bestDist > maxSnapM) return null;
+  return { id: bestId, distM: bestDist };
+}
+
+/**
+ * Fast binary-heap A* shortest hiking-path search between two snapped trail nodes.
+ */
+function aStarRoute(
+  graph: TrailGraph,
+  adj: Map<string, AdjEdge[]>,
+  startId: string,
+  goalId: string
+): { nodeIds: string[]; trailNames: string[] } | null {
+  if (startId === goalId) return { nodeIds: [startId], trailNames: [] };
+
+  const goalNode = graph.nodes.get(goalId);
+  const startNode = graph.nodes.get(startId);
+  if (!goalNode || !startNode) return null;
+
+  const heap: Array<{ id: string; f: number }> = [
+    { id: startId, f: haversineDistanceM(startNode.lat, startNode.lon, goalNode.lat, goalNode.lon) },
+  ];
+  const pushHeap = (item: { id: string; f: number }) => {
+    heap.push(item);
+    let idx = heap.length - 1;
+    while (idx > 0) {
+      const p = (idx - 1) >> 1;
+      if (heap[p].f <= heap[idx].f) break;
+      const tmp = heap[p];
+      heap[p] = heap[idx];
+      heap[idx] = tmp;
+      idx = p;
+    }
+  };
+  const popHeap = (): { id: string; f: number } => {
+    const top = heap[0];
+    const last = heap.pop()!;
+    if (heap.length > 0) {
+      heap[0] = last;
+      let idx = 0;
+      while (true) {
+        const l = idx * 2 + 1;
+        const r = l + 1;
+        let smallest = idx;
+        if (l < heap.length && heap[l].f < heap[smallest].f) smallest = l;
+        if (r < heap.length && heap[r].f < heap[smallest].f) smallest = r;
+        if (smallest === idx) break;
+        const tmp = heap[idx];
+        heap[idx] = heap[smallest];
+        heap[smallest] = tmp;
+        idx = smallest;
+      }
+    }
+    return top;
+  };
+
+  const cameFrom = new Map<string, { prev: string; name?: string }>();
+  const gScore = new Map<string, number>([[startId, 0]]);
+  const closed = new Set<string>();
+
+  let expansions = 0;
+  while (heap.length > 0 && expansions < 60000) {
+    const { id: current } = popHeap();
+    if (closed.has(current)) continue;
+    closed.add(current);
+    expansions++;
+
+    if (current === goalId) {
+      const path: string[] = [current];
+      const names = new Set<string>();
+      let cur = current;
+      while (cameFrom.has(cur)) {
+        const step = cameFrom.get(cur)!;
+        if (step.name) names.add(step.name);
+        cur = step.prev;
+        path.push(cur);
+      }
+      path.reverse();
+      return { nodeIds: path, trailNames: Array.from(names) };
+    }
+
+    const neighbors = adj.get(current) ?? [];
+    const curG = gScore.get(current) ?? Infinity;
+
+    for (const edge of neighbors) {
+      if (closed.has(edge.to)) continue;
+      const tentativeG = curG + edge.cost;
+      if (tentativeG < (gScore.get(edge.to) ?? Infinity)) {
+        cameFrom.set(edge.to, { prev: current, name: edge.name });
+        gScore.set(edge.to, tentativeG);
+        const nb = graph.nodes.get(edge.to)!;
+        const h = haversineDistanceM(nb.lat, nb.lon, goalNode.lat, goalNode.lon);
+        pushHeap({ id: edge.to, f: tentativeG + h });
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Reconstructs the most likely walked hiking route connecting all photo/video
+ * viewpoints in chronological order using OpenStreetMap (or Gran Canaria Sendero)
+ * walking trails, and computes distance + elevation gain/loss + total vertical distance.
+ */
+export function reconstructHikeRoute(
+  viewpoints: Viewpoint[],
+  graph: TrailGraph,
+  dem: ElevationField,
+  options?: { snapToTrails?: boolean; maxSnapM?: number }
+): HikeRoute {
+  const snapToTrails = options?.snapToTrails ?? true;
+  const maxSnapM = options?.maxSnapM ?? 650;
+
+  // Sort stops chronologically by capture timestamp (falling back to original order)
+  const ordered = [...viewpoints].sort((a, b) => {
+    const ta = a.recordedAt ? Date.parse(a.recordedAt) : NaN;
+    const tb = b.recordedAt ? Date.parse(b.recordedAt) : NaN;
+    if (Number.isFinite(ta) && Number.isFinite(tb)) return ta - tb;
+    return 0;
+  });
+
+  // Build elevation-weighted undirected adjacency list
+  const adj = new Map<string, AdjEdge[]>();
+  if (snapToTrails && graph.edges.length > 0) {
+    for (const e of graph.edges) {
+      const na = graph.nodes.get(e.from);
+      const nb = graph.nodes.get(e.to);
+      if (!na || !nb) continue;
+      const distM = haversineDistanceM(na.lat, na.lon, nb.lat, nb.lon);
+      const ha = dem.sampleElevation(na.lat, na.lon);
+      const hb = dem.sampleElevation(nb.lat, nb.lon);
+      const mult = highwayCostMultiplier(e.highway);
+      const label = e.name || e.ref;
+
+      // Slight hiking effort penalty for steep climbs (Naismith/Tobler-style)
+      const upAB = Math.max(0, hb - ha);
+      const upBA = Math.max(0, ha - hb);
+
+      if (!adj.has(e.from)) adj.set(e.from, []);
+      if (!adj.has(e.to)) adj.set(e.to, []);
+      adj.get(e.from)!.push({ to: e.to, distM, cost: (distM + upAB * 2.5) * mult, name: label });
+      adj.get(e.to)!.push({ to: e.from, distM, cost: (distM + upBA * 2.5) * mult, name: label });
+    }
+  }
+
+  const mainComponent = snapToTrails && adj.size > 0 ? findMainComponent(adj) : new Set<string>();
+
+  const legs: ReconstructedLeg[] = [];
+  const fullPath: Array<{ lat: number; lon: number }> = [];
+  const stopCumulativeDistM: number[] = [];
+
+  if (ordered.length > 0) {
+    fullPath.push({ lat: ordered[0].location.lat, lon: ordered[0].location.lon });
+    stopCumulativeDistM.push(0);
+  }
+
+  let runningPathDist = 0;
+
+  for (let i = 0; i < ordered.length - 1; i++) {
+    const a = ordered[i];
+    const b = ordered[i + 1];
+    const directDist = haversineDistanceM(a.location.lat, a.location.lon, b.location.lat, b.location.lon);
+
+    let legCoords: Array<{ lat: number; lon: number }> = [
+      { lat: a.location.lat, lon: a.location.lon },
+      { lat: b.location.lat, lon: b.location.lon },
+    ];
+    let mode: ReconstructedLeg['mode'] = 'direct';
+    let trailNames: string[] = [];
+
+    if (snapToTrails && mainComponent.size > 0) {
+      const snapA = findNearestNode(graph, mainComponent, a.location.lat, a.location.lon, maxSnapM);
+      const snapB = findNearestNode(graph, mainComponent, b.location.lat, b.location.lon, maxSnapM);
+
+      if (snapA && snapB) {
+        const solved = aStarRoute(graph, adj, snapA.id, snapB.id);
+        if (solved && solved.nodeIds.length >= 2) {
+          const snappedCoords = solved.nodeIds.map((nid) => {
+            const n = graph.nodes.get(nid)!;
+            return { lat: n.lat, lon: n.lon };
+          });
+
+          // Verify trail detour is physically plausible (< 3.5x direct distance + 1 km buffer)
+          let snappedDist = 0;
+          for (let k = 1; k < snappedCoords.length; k++) {
+            snappedDist += haversineDistanceM(
+              snappedCoords[k - 1].lat,
+              snappedCoords[k - 1].lon,
+              snappedCoords[k].lat,
+              snappedCoords[k].lon
+            );
+          }
+
+          if (snappedDist <= Math.max(directDist * 3.5, directDist + 1200)) {
+            const pts: Array<{ lat: number; lon: number }> = [];
+            if (snapA.distM > 25) pts.push({ lat: a.location.lat, lon: a.location.lon });
+            pts.push(...snappedCoords);
+            if (snapB.distM > 25) pts.push({ lat: b.location.lat, lon: b.location.lon });
+            legCoords = pts;
+            mode = graph.source === 'osm' ? 'osm-trail' : 'gc-sendero';
+            trailNames = solved.trailNames;
+          }
+        }
+      }
+    }
+
+    let legDist = 0;
+    for (let k = 1; k < legCoords.length; k++) {
+      legDist += haversineDistanceM(
+        legCoords[k - 1].lat,
+        legCoords[k - 1].lon,
+        legCoords[k].lat,
+        legCoords[k].lon
+      );
+      fullPath.push(legCoords[k]);
+    }
+
+    runningPathDist += legDist;
+    stopCumulativeDistM.push(runningPathDist);
+
+    legs.push({
+      fromViewpointId: a.id,
+      toViewpointId: b.id,
+      mode,
+      trailNames,
+      coords: legCoords,
+      distanceM: legDist,
+    });
+  }
+
+  const stats = computeHikeStats(ordered, legs, fullPath, stopCumulativeDistM, dem);
+
+  return {
+    orderedViewpointIds: ordered.map((v) => v.id),
+    legs,
+    fullPath,
+    stats,
+    trailSource: graph.source,
+  };
+}
+
+/**
+ * Resamples the reconstructed path every ~25 m, samples DEM elevation along the trail,
+ * and computes 3D distance walked, ascent, descent, and total vertical distance traversed.
+ */
+export function computeHikeStats(
+  orderedViewpoints: Viewpoint[],
+  legs: ReconstructedLeg[],
+  fullPath: Array<{ lat: number; lon: number }>,
+  stopCumulativeDistM: number[],
+  dem: ElevationField
+): HikeStats {
+  const profile: ElevationSample[] = [];
+  const stepM = 30;
+  let totalDist3D = 0;
+  let flatDist = 0;
+
+  if (fullPath.length === 1) {
+    const p = fullPath[0];
+    const alt = orderedViewpoints[0]?.location.alt || dem.sampleElevation(p.lat, p.lon);
+    profile.push({ distM: 0, altM: alt, lat: p.lat, lon: p.lon });
+  } else if (fullPath.length >= 2) {
+    let prevLat = fullPath[0].lat;
+    let prevLon = fullPath[0].lon;
+    let prevAlt = dem.sampleElevation(prevLat, prevLon);
+    profile.push({ distM: 0, altM: prevAlt, lat: prevLat, lon: prevLon });
+
+    for (let i = 1; i < fullPath.length; i++) {
+      const next = fullPath[i];
+      const segFlat = haversineDistanceM(prevLat, prevLon, next.lat, next.lon);
+      const subSteps = Math.max(1, Math.ceil(segFlat / stepM));
+
+      for (let s = 1; s <= subSteps; s++) {
+        const t = s / subSteps;
+        const lat = prevLat + (next.lat - prevLat) * t;
+        const lon = prevLon + (next.lon - prevLon) * t;
+        const alt = dem.sampleElevation(lat, lon);
+        const prevSample = profile[profile.length - 1];
+        const dHoriz = haversineDistanceM(prevSample.lat, prevSample.lon, lat, lon);
+        const dVert = alt - prevSample.altM;
+        const d3D = Math.hypot(dHoriz, dVert);
+
+        flatDist += dHoriz;
+        totalDist3D += d3D;
+        profile.push({ distM: totalDist3D, altM: alt, lat, lon });
+      }
+
+      prevLat = next.lat;
+      prevLon = next.lon;
+      prevAlt = profile[profile.length - 1].altM;
+    }
+  }
+
+  // Hysteresis filter (6 m deadband) to avoid DEM noise inflating vertical gain/loss
+  const deadbandM = 6;
+  let ascentM = 0;
+  let descentM = 0;
+  let minAltM = Infinity;
+  let maxAltM = -Infinity;
+
+  if (profile.length > 0) {
+    let anchorAlt = profile[0].altM;
+    for (const s of profile) {
+      if (s.altM < minAltM) minAltM = s.altM;
+      if (s.altM > maxAltM) maxAltM = s.altM;
+      const diff = s.altM - anchorAlt;
+      if (diff >= deadbandM) {
+        ascentM += diff;
+        anchorAlt = s.altM;
+      } else if (diff <= -deadbandM) {
+        descentM += -diff;
+        anchorAlt = s.altM;
+      }
+    }
+  } else {
+    minAltM = 0;
+    maxAltM = 0;
+  }
+
+  // Scale stop flat distances to 3D profile length
+  const scale3D = flatDist > 1 ? totalDist3D / flatDist : 1;
+  const stopMarkers: RouteStopMarker[] = orderedViewpoints.map((vp, idx) => ({
+    viewpointId: vp.id,
+    stopNumber: idx + 1,
+    name: vp.name,
+    source: vp.source,
+    distM: (stopCumulativeDistM[idx] ?? 0) * scale3D,
+    altM: vp.location.alt > 0 ? vp.location.alt : dem.sampleElevation(vp.location.lat, vp.location.lon),
+    lat: vp.location.lat,
+    lon: vp.location.lon,
+    recordedAt: vp.recordedAt,
+  }));
+
+  const matchedTrailLegs = legs.filter((l) => l.mode !== 'direct').length;
+
+  return {
+    totalDistanceM: Math.round(totalDist3D),
+    ascentM: Math.round(ascentM),
+    descentM: Math.round(descentM),
+    totalVerticalM: Math.round(ascentM + descentM),
+    minAltM: Math.round(minAltM),
+    maxAltM: Math.round(maxAltM),
+    matchedTrailLegs,
+    totalLegs: legs.length,
+    profile,
+    stopMarkers,
+  };
+}

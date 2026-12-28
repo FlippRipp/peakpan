@@ -1,5 +1,5 @@
 import React, { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
-import { EyeOff, Video } from 'lucide-react';
+import { Camera, EyeOff, Video } from 'lucide-react';
 import type { CameraPose, HorizonProfile, ProjectedPin, Viewpoint } from '../types';
 import {
   formatDistance,
@@ -297,20 +297,32 @@ function drawDemWireframeOverlay(
 }
 
 /**
- * Simple horizontal de-cluttering so nearby peak labels stay legible without stacking on top of each other.
+ * Horizontal & vertical de-cluttering so nearby peak labels stay legible without
+ * stacking on top of each other or hiding behind orange viewpoint pin cards.
  */
-function declutterPeakPins(pins: ProjectedPin[], minGapNormX = 0.085): ProjectedPin[] {
+function declutterPeakPins(
+  pins: ProjectedPin[],
+  vpPins: ProjectedPin[],
+  minGapNormX = 0.145
+): ProjectedPin[] {
+  const activeVps = vpPins.filter((v) => v.inFrame);
   const sorted = [...pins].sort((a, b) => {
-    // Prioritize visible peaks, then taller summits
     if (a.visible !== b.visible) return a.visible ? -1 : 1;
     return b.altitudeM - a.altitudeM;
   });
 
   const kept: ProjectedPin[] = [];
   for (const pin of sorted) {
-    if (!pin.inFrame) continue;
+    if (!pin.inFrame || pin.screenX < 0.06 || pin.screenX > 0.94 || pin.screenY < 0.14 || pin.screenY > 0.85) {
+      continue;
+    }
+    const overlapsVp = activeVps.some(
+      (v) => Math.abs(v.screenX - pin.screenX) < 0.17 && Math.abs(v.screenY - pin.screenY) < 0.16
+    );
+    if (overlapsVp) continue;
+
     const tooClose = kept.some(
-      (k) => Math.abs(k.screenX - pin.screenX) < minGapNormX && Math.abs(k.screenY - pin.screenY) < 0.1
+      (k) => Math.abs(k.screenX - pin.screenX) < minGapNormX && Math.abs(k.screenY - pin.screenY) < 0.12
     );
     if (!tooClose) kept.push(pin);
   }
@@ -345,6 +357,7 @@ export const VideoPanViewport = forwardRef<VideoPanViewportHandle, VideoPanViewp
   ) => {
     const stageRef = useRef<HTMLDivElement | null>(null);
     const videoRef = useRef<HTMLVideoElement | null>(null);
+    const photoRef = useRef<HTMLImageElement | null>(null);
     const demoCanvasRef = useRef<HTMLCanvasElement | null>(null);
     const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
     const dragStateRef = useRef<{
@@ -357,16 +370,29 @@ export const VideoPanViewport = forwardRef<VideoPanViewportHandle, VideoPanViewp
       moved: boolean;
     } | null>(null);
 
-    // Expose frame capture for DEM skyline auto-matching
+    // Expose frame capture for DEM skyline auto-matching (supports video, photo, and demo)
     useImperativeHandle(ref, () => ({
       captureFrameImageData(targetWidth = 360): ImageData | null {
-        const sourceEl = viewpoint.source === 'video' ? videoRef.current : demoCanvasRef.current;
+        const sourceEl =
+          viewpoint.source === 'video'
+            ? videoRef.current
+            : viewpoint.source === 'photo'
+              ? photoRef.current
+              : demoCanvasRef.current;
         if (!sourceEl) return null;
 
         const srcW =
-          sourceEl instanceof HTMLVideoElement ? sourceEl.videoWidth : sourceEl.width;
+          sourceEl instanceof HTMLVideoElement
+            ? sourceEl.videoWidth
+            : sourceEl instanceof HTMLImageElement
+              ? sourceEl.naturalWidth
+              : sourceEl.width;
         const srcH =
-          sourceEl instanceof HTMLVideoElement ? sourceEl.videoHeight : sourceEl.height;
+          sourceEl instanceof HTMLVideoElement
+            ? sourceEl.videoHeight
+            : sourceEl instanceof HTMLImageElement
+              ? sourceEl.naturalHeight
+              : sourceEl.height;
         if (!srcW || !srcH) return null;
 
         const w = Math.min(targetWidth, srcW);
@@ -427,7 +453,7 @@ export const VideoPanViewport = forwardRef<VideoPanViewportHandle, VideoPanViewp
 
     // Smooth requestAnimationFrame clock for playing video OR demo pan loop
     useEffect(() => {
-      if (!isPlaying) return;
+      if (!isPlaying || viewpoint.source === 'photo') return;
       let rafId = 0;
       let lastTs = performance.now();
 
@@ -537,14 +563,15 @@ export const VideoPanViewport = forwardRef<VideoPanViewportHandle, VideoPanViewp
       ds.lastX = e.clientX;
       ds.lastY = e.clientY;
 
-      if (interactionMode === 'scrub') {
+      if (interactionMode === 'scrub' && viewpoint.source !== 'photo') {
         // Dragging left scrubs forward (natural panorama drag feel)
         const totalDx = e.clientX - ds.startX;
         const secondsPerWidth = viewpoint.durationSec * 0.85;
         const nextT = ds.startTime - (totalDx / rect.width) * secondsPerWidth;
         const clamped = Math.max(0, Math.min(viewpoint.durationSec, nextT));
         onTimeUpdate(clamped);
-      } else if (interactionMode === 'align') {
+      } else if (interactionMode === 'align' || viewpoint.source === 'photo') {
+        // On still photos, dragging directly adjusts alignment for effortless DEM ridge lock
         const dYawDeg = -(dx / rect.width) * pose.hfovDeg;
         const vfovDeg = pose.hfovDeg / Math.max(pose.aspectRatio, 0.5);
         const dPitchDeg = (dy / rect.height) * vfovDeg;
@@ -563,7 +590,9 @@ export const VideoPanViewport = forwardRef<VideoPanViewportHandle, VideoPanViewp
       }
     };
 
-    const visiblePeaks = showPeakLabels ? declutterPeakPins(peakPins) : [];
+    const visiblePeaks = showPeakLabels
+      ? declutterPeakPins(peakPins, showViewpointPins ? viewpointPins : [])
+      : [];
 
     return (
       <div
@@ -584,6 +613,14 @@ export const VideoPanViewport = forwardRef<VideoPanViewportHandle, VideoPanViewp
             loop
             preload="auto"
           />
+        ) : viewpoint.source === 'photo' && viewpoint.imageUrl ? (
+          <img
+            ref={photoRef}
+            className="viewport-media-layer"
+            src={viewpoint.imageUrl}
+            alt={viewpoint.name}
+            draggable={false}
+          />
         ) : (
           <canvas ref={demoCanvasRef} className="viewport-media-layer" />
         )}
@@ -593,10 +630,10 @@ export const VideoPanViewport = forwardRef<VideoPanViewportHandle, VideoPanViewp
         {interactionMode !== 'scrub' && (
           <div className="mode-banner" role="status">
             {interactionMode === 'align' ? (
-              <span>Drag directly on the video to match the green DEM ridge lines to the mountains</span>
+              <span>Drag directly on the view to match the green DEM ridge lines to the mountains</span>
             ) : (
               <span>
-                Click on <strong>{landmarkTargetName ?? 'the landmark'}</strong> in the video to snap alignment
+                Click on <strong>{landmarkTargetName ?? 'the landmark'}</strong> to snap alignment
               </span>
             )}
             <button type="button" className="mode-banner-cancel" onClick={onCancelMode}>
@@ -638,14 +675,23 @@ export const VideoPanViewport = forwardRef<VideoPanViewportHandle, VideoPanViewp
                     top: `${pin.screenY * 100}%`,
                   }}
                   onClick={() => pin.targetViewpointId && onJumpToViewpoint(pin.targetViewpointId)}
-                  title={`Jump to ${pin.label} video pan (${formatDistance(pin.distanceM)}, ${formatElevationDelta(pin.elevationDeltaM)})`}
+                  title={`Jump to ${pin.label} (${formatDistance(pin.distanceM)}, ${formatElevationDelta(pin.elevationDeltaM)})`}
                 >
                   <div className="vp-pin-card">
                     <span className="vp-pin-icon">
-                      {pin.visible ? <Video size={14} /> : <EyeOff size={14} />}
+                      {!pin.visible ? (
+                        <EyeOff size={14} />
+                      ) : pin.subtitle?.toLowerCase().includes('photo') ? (
+                        <Camera size={14} />
+                      ) : (
+                        <Video size={14} />
+                      )}
                     </span>
                     <span className="vp-pin-meta">
-                      <span className="vp-pin-name">{pin.label}</span>
+                      <span className="vp-pin-name">
+                        {pin.stopNumber ? `#${pin.stopNumber} · ` : ''}
+                        {pin.label}
+                      </span>
                       <span className="vp-pin-stats">
                         <span>{formatDistance(pin.distanceM)}</span>
                         <span>·</span>
