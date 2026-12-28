@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import * as maplibregl from 'maplibre-gl';
 import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import 'maplibre-gl/dist/maplibre-gl.css';
-import { Compass, Layers, LocateFixed, Route } from 'lucide-react';
+import { LocateFixed } from 'lucide-react';
 import type {
   ElevationSample,
   HikeRoute,
@@ -25,10 +25,9 @@ interface HikeMap3DProps {
   yawDeg: number;
   hfovDeg: number;
   mapStyle: MapLayerStyle;
-  snapToTrails: boolean;
+  is3D: boolean;
+  terrainExaggeration: number;
   hoveredSample: ElevationSample | null;
-  onChangeMapStyle: (style: MapLayerStyle) => void;
-  onToggleSnapToTrails: () => void;
   onSelectViewpoint: (id: string, openViewer?: boolean) => void;
 }
 
@@ -67,7 +66,7 @@ function buildFovConeFeature(lat: number, lon: number, yawDeg: number, hfovDeg: 
   };
 }
 
-function createBaseStyle(): maplibregl.StyleSpecification {
+function createHighFidelity3DStyle(exaggeration: number): maplibregl.StyleSpecification {
   return {
     version: 8,
     sources: {
@@ -77,7 +76,7 @@ function createBaseStyle(): maplibregl.StyleSpecification {
           'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
         ],
         tileSize: 256,
-        maxzoom: 17,
+        maxzoom: 18,
         attribution: '© Esri',
       },
       'open-topo': {
@@ -87,61 +86,71 @@ function createBaseStyle(): maplibregl.StyleSpecification {
         maxzoom: 16,
         attribution: '© OpenStreetMap · OpenTopoMap',
       },
+      // AWS Terrarium DEM goes up to z=15 (~4.7m/px) for crisp 3D mountain ridges and barrancos
       'terrarium-dem': {
         type: 'raster-dem',
         tiles: ['https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png'],
         tileSize: 256,
         encoding: 'terrarium',
-        maxzoom: 14,
+        maxzoom: 15,
       },
       'terrarium-hillshade': {
         type: 'raster-dem',
         tiles: ['https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png'],
         tileSize: 256,
         encoding: 'terrarium',
-        maxzoom: 14,
+        maxzoom: 15,
       },
     },
     layers: [
       {
         id: 'bg',
         type: 'background',
-        paint: { 'background-color': '#131820' },
+        paint: { 'background-color': '#111720' },
       },
       {
         id: 'layer-satellite',
         type: 'raster',
         source: 'esri-satellite',
-        paint: { 'raster-opacity': 1 },
+        paint: {
+          'raster-opacity': 1,
+          'raster-contrast': 0.08,
+          'raster-saturation': 0.06,
+        },
       },
       {
         id: 'layer-topo',
         type: 'raster',
         source: 'open-topo',
-        paint: { 'raster-opacity': 0.38 },
+        paint: {
+          // Hybrid uses crisp satellite + multidirectional hillshade + OSM vector trails (no blurry raster wash)
+          'raster-opacity': 0,
+        },
       },
       {
         id: 'layer-hillshade',
         type: 'hillshade',
         source: 'terrarium-hillshade',
         paint: {
-          'hillshade-exaggeration': 0.35,
-          'hillshade-shadow-color': '#0b1018',
-          'hillshade-highlight-color': '#fff4e0',
+          'hillshade-method': 'multidirectional',
+          'hillshade-exaggeration': 0.62,
+          'hillshade-shadow-color': ['#0a1019', '#0f1622', '#121824', '#080d14'],
+          'hillshade-highlight-color': ['#fff7e6', '#ffe9c4', '#ffffff', '#fff0d6'],
+          'hillshade-illumination-anchor': 'map',
         },
       },
     ],
     terrain: {
       source: 'terrarium-dem',
-      exaggeration: 1.25,
+      exaggeration,
     },
     sky: {
-      'sky-color': '#1d324d',
-      'sky-horizon-blend': 0.5,
-      'horizon-color': '#b88f6d',
+      'sky-color': '#1c3b63',
+      'sky-horizon-blend': 0.45,
+      'horizon-color': '#d1ab88',
       'horizon-fog-blend': 0.5,
-      'fog-color': '#2b3949',
-      'fog-ground-blend': 0.2,
+      'fog-color': '#52657a',
+      'fog-ground-blend': 0.15,
     },
   };
 }
@@ -155,17 +164,15 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
   yawDeg,
   hfovDeg,
   mapStyle,
-  snapToTrails,
+  is3D,
+  terrainExaggeration,
   hoveredSample,
-  onChangeMapStyle,
-  onToggleSnapToTrails,
   onSelectViewpoint,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
   const markersRef = useRef<maplibregl.Marker[]>([]);
   const [mapReady, setMapReady] = useState(false);
-  const [is3D, setIs3D] = useState(true);
   const [webglError, setWebglError] = useState<string | null>(null);
 
   const stopNumberById = useMemo(() => {
@@ -174,7 +181,7 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
     return m;
   }, [hikeRoute.orderedViewpointIds]);
 
-  // Initialize MapLibre GL 3D instance once
+  // Initialize high-fidelity MapLibre GL 3D instance once
   useEffect(() => {
     const container = containerRef.current;
     if (!container) return;
@@ -183,12 +190,12 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
     try {
       map = new maplibregl.Map({
         container,
-        style: createBaseStyle(),
+        style: createHighFidelity3DStyle(terrainExaggeration),
         center: [activeViewpoint.location.lon, activeViewpoint.location.lat],
-        zoom: 12.6,
-        pitch: 56,
-        bearing: -18,
-        maxPitch: 76,
+        zoom: 13.4,
+        pitch: is3D ? 68 : 0,
+        bearing: -22,
+        maxPitch: 85,
         attributionControl: { compact: true },
       });
     } catch (err) {
@@ -197,7 +204,7 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
       return;
     }
 
-    map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'bottom-right');
+    map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'top-right');
 
     const attachLayers = () => {
       if (map.getSource('hike-route')) {
@@ -205,23 +212,32 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
         return;
       }
 
-      // Nearby walking trail network (subtle crisp vector lines)
+      // Nearby OSM walking trails (clean crisp vector trails over 3D terrain)
       map.addSource('trail-network', {
         type: 'geojson',
         data: { type: 'FeatureCollection', features: [] },
+      });
+      map.addLayer({
+        id: 'trail-network-casing',
+        type: 'line',
+        source: 'trail-network',
+        paint: {
+          'line-color': 'rgba(12, 16, 22, 0.55)',
+          'line-width': 3,
+        },
       });
       map.addLayer({
         id: 'trail-network-line',
         type: 'line',
         source: 'trail-network',
         paint: {
-          'line-color': 'rgba(248, 240, 224, 0.34)',
-          'line-width': 1.35,
-          'line-dasharray': [3, 3],
+          'line-color': 'rgba(246, 232, 198, 0.72)',
+          'line-width': 1.5,
+          'line-dasharray': [3, 2.5],
         },
       });
 
-      // Reconstructed walked route (glow + crisp sunlit terracotta line)
+      // Reconstructed walked route (glow + dark casing + vivid sunlit terracotta core)
       map.addSource('hike-route', {
         type: 'geojson',
         data: { type: 'FeatureCollection', features: [] },
@@ -232,9 +248,19 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
         source: 'hike-route',
         layout: { 'line-join': 'round', 'line-cap': 'round' },
         paint: {
-          'line-color': 'rgba(232, 122, 66, 0.42)',
-          'line-width': 11,
+          'line-color': 'rgba(235, 118, 56, 0.48)',
+          'line-width': 12,
           'line-blur': 4,
+        },
+      });
+      map.addLayer({
+        id: 'hike-route-casing',
+        type: 'line',
+        source: 'hike-route',
+        layout: { 'line-join': 'round', 'line-cap': 'round' },
+        paint: {
+          'line-color': '#1a120d',
+          'line-width': 5.6,
         },
       });
       map.addLayer({
@@ -243,8 +269,8 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
         source: 'hike-route',
         layout: { 'line-join': 'round', 'line-cap': 'round' },
         paint: {
-          'line-color': '#f58b52',
-          'line-width': 3.8,
+          'line-color': '#ff8c4a',
+          'line-width': 3.6,
         },
       });
 
@@ -259,7 +285,7 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
         source: 'camera-fov',
         paint: {
           'fill-color': '#4cb8a0',
-          'fill-opacity': 0.25,
+          'fill-opacity': 0.28,
         },
       });
       map.addLayer({
@@ -267,7 +293,7 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
         type: 'line',
         source: 'camera-fov',
         paint: {
-          'line-color': '#64e0c4',
+          'line-color': '#6ef0d2',
           'line-width': 1.8,
         },
       });
@@ -300,9 +326,9 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
         source: 'summit-peaks',
         paint: {
           'circle-radius': 3.5,
-          'circle-color': '#f0e7d8',
-          'circle-stroke-width': 1.2,
-          'circle-stroke-color': '#1a2029',
+          'circle-color': '#f5ebd8',
+          'circle-stroke-width': 1.4,
+          'circle-stroke-color': '#121720',
         },
       });
 
@@ -334,7 +360,7 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Update basemap layer blend (Hybrid / Satellite / Topo)
+  // Update basemap layer blend (Hybrid Sat+Trails / Pure Satellite / OpenTopoMap)
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
@@ -342,22 +368,38 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
     if (mapStyle === 'satellite') {
       map.setPaintProperty('layer-satellite', 'raster-opacity', 1);
       map.setPaintProperty('layer-topo', 'raster-opacity', 0);
+      map.setPaintProperty('layer-hillshade', 'hillshade-exaggeration', 0.42);
+      if (map.getLayer('trail-network-line')) {
+        map.setLayoutProperty('trail-network-line', 'visibility', 'none');
+        map.setLayoutProperty('trail-network-casing', 'visibility', 'none');
+      }
     } else if (mapStyle === 'topo') {
       map.setPaintProperty('layer-satellite', 'raster-opacity', 0);
       map.setPaintProperty('layer-topo', 'raster-opacity', 1);
+      map.setPaintProperty('layer-hillshade', 'hillshade-exaggeration', 0.48);
+      if (map.getLayer('trail-network-line')) {
+        map.setLayoutProperty('trail-network-line', 'visibility', 'visible');
+        map.setLayoutProperty('trail-network-casing', 'visibility', 'visible');
+      }
     } else {
+      // hybrid (Topo + Sat): 100% sharp satellite + strong multidirectional 3D hillshade + crisp OSM vector trails!
       map.setPaintProperty('layer-satellite', 'raster-opacity', 1);
-      map.setPaintProperty('layer-topo', 'raster-opacity', 0.38);
+      map.setPaintProperty('layer-topo', 'raster-opacity', 0.14);
+      map.setPaintProperty('layer-hillshade', 'hillshade-exaggeration', 0.68);
+      if (map.getLayer('trail-network-line')) {
+        map.setLayoutProperty('trail-network-line', 'visibility', 'visible');
+        map.setLayoutProperty('trail-network-casing', 'visibility', 'visible');
+      }
     }
   }, [mapStyle, mapReady]);
 
-  // Toggle 3D Terrain pitch vs 2D top-down
+  // Toggle 3D Terrain pitch & exaggeration
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
-    map.setTerrain(is3D ? { source: 'terrarium-dem', exaggeration: 1.25 } : null);
-    map.easeTo({ pitch: is3D ? 56 : 0, duration: 550 });
-  }, [is3D, mapReady]);
+    map.setTerrain(is3D ? { source: 'terrarium-dem', exaggeration: terrainExaggeration } : null);
+    map.easeTo({ pitch: is3D ? 68 : 0, duration: 500 });
+  }, [is3D, terrainExaggeration, mapReady]);
 
   // Sync trail network, reconstructed hike route, and peaks GeoJSON
   useEffect(() => {
@@ -370,7 +412,7 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
         type: 'FeatureCollection',
         features: trailGraph.polylines
           .filter((p) => p.highway === 'path' || p.highway === 'footway' || p.highway === 'track' || p.highway === 'steps')
-          .slice(0, 800)
+          .slice(0, 900)
           .map((p) => ({
             type: 'Feature',
             properties: { name: p.name ?? p.ref ?? '', highway: p.highway },
@@ -497,8 +539,8 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
     if (viewpoints.length === 1) {
       map.flyTo({
         center: [viewpoints[0].location.lon, viewpoints[0].location.lat],
-        zoom: 13.5,
-        pitch: is3D ? 56 : 0,
+        zoom: 14.2,
+        pitch: is3D ? 68 : 0,
       });
       return;
     }
@@ -508,10 +550,10 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
     for (const pt of hikeRoute.fullPath) bounds.extend([pt.lon, pt.lat]);
 
     map.fitBounds(bounds, {
-      padding: { top: 100, bottom: 210, left: 60, right: 60 },
-      maxZoom: 14.2,
-      pitch: is3D ? 54 : 0,
-      duration: 650,
+      padding: { top: 44, bottom: 44, left: 40, right: 48 },
+      maxZoom: 14.6,
+      pitch: is3D ? 66 : 0,
+      duration: 600,
     });
   };
 
@@ -532,61 +574,16 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
         <div ref={containerRef} className="map3d-canvas" />
       )}
 
-      {/* Floating Basemap & Trail Controls */}
-      <div className="map3d-controls" aria-label="3D map controls">
-        <div className="segmented-pill" role="group" aria-label="Map layer style">
-          {(['hybrid', 'satellite', 'topo'] as MapLayerStyle[]).map((style) => (
-            <button
-              key={style}
-              type="button"
-              id={`btn-map-style-${style}`}
-              className={`seg-btn ${mapStyle === style ? 'active' : ''}`}
-              onClick={() => onChangeMapStyle(style)}
-            >
-              {style === 'hybrid' ? 'Topo + Sat' : style === 'satellite' ? 'Satellite' : 'Topo'}
-            </button>
-          ))}
-        </div>
-
-        <button
-          type="button"
-          className={`map-chip-btn ${is3D ? 'active' : ''}`}
-          onClick={() => setIs3D((v) => !v)}
-          title="Toggle 3D terrain elevation relief"
-        >
-          <Layers size={14} />
-          <span>{is3D ? '3D' : '2D'}</span>
-        </button>
-
-        <button
-          type="button"
-          className={`map-chip-btn ${snapToTrails ? 'active' : ''}`}
-          onClick={onToggleSnapToTrails}
-          title="Toggle OpenStreetMap walking trail route inference vs direct lines"
-        >
-          <Route size={14} />
-          <span>{snapToTrails ? 'Trail Guess' : 'Direct'}</span>
-        </button>
-
-        <button
-          type="button"
-          className="map-chip-btn"
-          onClick={handleFitBounds}
-          title="Fit full hike route into view"
-        >
-          <LocateFixed size={14} />
-        </button>
-      </div>
-
-      {/* Subtle Trail Source Indicator */}
-      <div className="map3d-badge">
-        <Compass size={12} />
-        <span>
-          {hikeRoute.trailSource === 'osm'
-            ? 'Live OSM Walking Trails'
-            : 'Gran Canaria Sendero Trails'}
-        </span>
-      </div>
+      {/* Single compact Fit button — all layer/3D/trail toggles live cleanly in the non-overlapping top toolbar */}
+      <button
+        type="button"
+        className="map-fit-fab"
+        onClick={handleFitBounds}
+        title="Fit full hike route into view"
+        aria-label="Fit full hike route into view"
+      >
+        <LocateFixed size={16} />
+      </button>
     </div>
   );
 };

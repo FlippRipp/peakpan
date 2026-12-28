@@ -1,5 +1,13 @@
 import React, { useState } from 'react';
-import { ArrowDownRight, ArrowUpRight, Footprints, Mountain, TrendingUp } from 'lucide-react';
+import {
+  ArrowDownRight,
+  ArrowUpRight,
+  ChevronDown,
+  ChevronUp,
+  Footprints,
+  Mountain,
+  TrendingUp,
+} from 'lucide-react';
 import type { ElevationSample, HikeRoute } from '../types';
 import { formatDistance } from '../engine/geo';
 
@@ -18,12 +26,16 @@ export const ElevationProfile: React.FC<ElevationProfileProps> = ({
 }) => {
   const { stats } = hikeRoute;
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  // Expanded by default on desktop; collapsible on phone portrait so the 3D map has maximum room
+  const [chartExpanded, setChartExpanded] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 768 : true
+  );
 
   const width = 560;
-  const height = 84;
+  const height = 78;
   const padX = 12;
-  const padTop = 14;
-  const padBot = 12;
+  const padTop = 12;
+  const padBot = 10;
 
   const samples = stats.profile;
   const maxDist = Math.max(stats.totalDistanceM, 1);
@@ -69,62 +81,68 @@ export const ElevationProfile: React.FC<ElevationProfileProps> = ({
   };
 
   return (
-    <section className="elevation-dock" aria-label="Hike route stats and elevation profile">
-      <div className="hike-stats-row">
-        <div className="stat-pill">
-          <Footprints size={14} className="stat-icon terracotta" />
-          <div>
-            <div className="stat-val">{formatDistance(stats.totalDistanceM)}</div>
-            <div className="stat-lbl">Distance Walked</div>
+    <section className="elevation-bar" aria-label="Hike route stats and elevation profile">
+      <div className="hike-stats-header">
+        <div className="hike-stats-grid">
+          <div className="stat-pill">
+            <Footprints size={14} className="stat-icon terracotta" />
+            <div>
+              <div className="stat-val">{formatDistance(stats.totalDistanceM)}</div>
+              <div className="stat-lbl">Distance</div>
+            </div>
+          </div>
+
+          <div className="stat-pill">
+            <TrendingUp size={14} className="stat-icon sage" />
+            <div>
+              <div className="stat-val">{stats.totalVerticalM.toLocaleString()} m</div>
+              <div className="stat-lbl">Vertical</div>
+            </div>
+          </div>
+
+          <div className="stat-pill">
+            <ArrowUpRight size={14} className="stat-icon sage" />
+            <div>
+              <div className="stat-val">+{stats.ascentM.toLocaleString()} m</div>
+              <div className="stat-lbl">Ascent</div>
+            </div>
+          </div>
+
+          <div className="stat-pill">
+            <ArrowDownRight size={14} className="stat-icon muted" />
+            <div>
+              <div className="stat-val">−{stats.descentM.toLocaleString()} m</div>
+              <div className="stat-lbl">Descent</div>
+            </div>
+          </div>
+
+          <div className="stat-pill stat-hide-xs">
+            <Mountain size={14} className="stat-icon ochre" />
+            <div>
+              <div className="stat-val">{stats.maxAltM.toLocaleString()} m</div>
+              <div className="stat-lbl">High</div>
+            </div>
           </div>
         </div>
 
-        <div className="stat-pill">
-          <TrendingUp size={14} className="stat-icon sage" />
-          <div>
-            <div className="stat-val">{stats.totalVerticalM.toLocaleString()} m</div>
-            <div className="stat-lbl">Total Vertical</div>
-          </div>
-        </div>
-
-        <div className="stat-pill">
-          <ArrowUpRight size={14} className="stat-icon sage" />
-          <div>
-            <div className="stat-val">+{stats.ascentM.toLocaleString()} m</div>
-            <div className="stat-lbl">Ascent</div>
-          </div>
-        </div>
-
-        <div className="stat-pill">
-          <ArrowDownRight size={14} className="stat-icon muted" />
-          <div>
-            <div className="stat-val">−{stats.descentM.toLocaleString()} m</div>
-            <div className="stat-lbl">Descent</div>
-          </div>
-        </div>
-
-        <div className="stat-pill">
-          <Mountain size={14} className="stat-icon ochre" />
-          <div>
-            <div className="stat-val">{stats.maxAltM.toLocaleString()} m</div>
-            <div className="stat-lbl">High Point</div>
-          </div>
-        </div>
-
-        <div className="route-match-chip">
-          {hovered ? (
-            <span>
-              {formatDistance(hovered.distM)} · <strong>{Math.round(hovered.altM)} m</strong>
-            </span>
-          ) : (
-            <span>
-              {stats.matchedTrailLegs}/{Math.max(stats.totalLegs, 1)} trail legs matched
-            </span>
-          )}
-        </div>
+        <button
+          type="button"
+          id="btn-toggle-profile"
+          className="profile-collapse-btn"
+          onClick={() => setChartExpanded((v) => !v)}
+          aria-expanded={chartExpanded}
+          title={chartExpanded ? 'Collapse elevation chart' : 'Show elevation chart'}
+        >
+          <span className="route-match-text">
+            {hovered
+              ? `${formatDistance(hovered.distM)} · ${Math.round(hovered.altM)} m`
+              : `${stats.matchedTrailLegs}/${Math.max(stats.totalLegs, 1)} trails`}
+          </span>
+          {chartExpanded ? <ChevronDown size={15} /> : <ChevronUp size={15} />}
+        </button>
       </div>
 
-      {samples.length >= 2 && (
+      {chartExpanded && samples.length >= 2 && (
         <svg
           className="elevation-svg"
           viewBox={`0 0 ${width} ${height}`}
@@ -139,7 +157,6 @@ export const ElevationProfile: React.FC<ElevationProfileProps> = ({
             </linearGradient>
           </defs>
 
-          {/* Subtle horizontal elevation gridlines */}
           <line x1={padX} y1={padTop} x2={width - padX} y2={padTop} stroke="hsla(38,20%,85%,0.08)" />
           <line
             x1={padX}
@@ -153,7 +170,6 @@ export const ElevationProfile: React.FC<ElevationProfileProps> = ({
           <path d={areaPath} fill="url(#elevFill)" />
           <path d={linePath} fill="none" stroke="hsl(166, 62%, 58%)" strokeWidth={2} />
 
-          {/* Hover vertical scrub line */}
           {hovered && (
             <g>
               <line
@@ -175,7 +191,6 @@ export const ElevationProfile: React.FC<ElevationProfileProps> = ({
             </g>
           )}
 
-          {/* Clickable numbered photo/video stop dots along the climb */}
           {stats.stopMarkers.map((stop) => {
             const x = toX(stop.distM);
             const y = toY(stop.altM);
