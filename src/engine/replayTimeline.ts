@@ -16,12 +16,22 @@ function haversineDistanceM(lat1: number, lon1: number, lat2: number, lon2: numb
   return 2 * EARTH_RADIUS_M * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
+/**
+ * Physical 3D virtual camera pose used by MapLibre v6
+ * `calculateCameraOptionsFromCameraLngLatAltRotation`.
+ * - `pitch`: 0° = straight down, 90° = level horizon, >90° = tilted upward toward peaks.
+ * - `firstPersonWeight`: 0 during aerial chase-cam/overview, 1 when locked at eye level on a stop.
+ */
 export interface ReplayCameraState {
-  lat: number;
-  lon: number;
-  zoom: number;
-  pitch: number;
-  bearing: number;
+  eyeLat: number;
+  eyeLon: number;
+  eyeAltM: number; // physical ASL altitude (un-exaggerated)
+  groundAltM: number; // ground elevation reference at eye position
+  bearing: number; // 0..360 compass yaw
+  pitch: number; // MapLibre pitch in degrees (e.g. 52..112)
+  roll: number; // degrees
+  vfovDeg: number; // vertical field of view in degrees
+  firstPersonWeight: number; // 0..1
 }
 
 export interface ReplayPathSample {
@@ -30,6 +40,11 @@ export interface ReplayPathSample {
   lat: number;
   lon: number;
   headingDeg: number;
+  // Wide Gaussian-smoothed gimbal rail (glides smoothly across switchbacks!)
+  gimbalLat: number;
+  gimbalLon: number;
+  gimbalAltM: number;
+  gimbalHeadingDeg: number;
   elapsedSec: number;
   clockTimeMs: number | null;
 }
@@ -43,8 +58,12 @@ export interface ReplayStopItem {
   lon: number;
   recordedAtMs: number | null;
   startYawDeg: number;
+  startPitchDeg: number; // camera vertical tilt (+ up, - down)
   endYawDeg: number;
+  endPitchDeg: number;
+  rollDeg: number;
   hfovDeg: number;
+  vfovDeg: number;
   mediaDurationSec: number;
 }
 
@@ -136,14 +155,16 @@ export interface ReplayBuildOptions {
   travelSpeedMps?: number; // default 100 m/s
   photoHoldSec?: number; // default 4.0 s
   clusterDistanceM?: number; // default 15 m
-  introDurationSec?: number; // default 1.5 s
-  zoomInDurationSec?: number; // default 1.6 s
-  zoomOutDurationSec?: number; // default 1.5 s
+  introDurationSec?: number; // default 1.6 s
+  zoomInDurationSec?: number; // default 2.0 s
+  zoomOutDurationSec?: number; // default 1.8 s
   finaleDurationSec?: number; // default 2.6 s
 }
 
 const DEG2RAD = Math.PI / 180;
 const RAD2DEG = 180 / Math.PI;
+const CHASE_VFOV_DEG = 42;
+const STOP_EYE_HEIGHT_M = 5.0; // eye-level clearance above rendered DEM surface
 
 export function clamp01(v: number): number {
   return Math.max(0, Math.min(1, v));
@@ -152,6 +173,11 @@ export function clamp01(v: number): number {
 export function easeInOutCubic(t: number): number {
   const x = clamp01(t);
   return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+}
+
+export function easeInOutQuint(t: number): number {
+  const x = clamp01(t);
+  return x < 0.5 ? 16 * x * x * x * x * x : 1 - Math.pow(-2 * x + 2, 5) / 2;
 }
 
 export function easeOutCubic(t: number): number {
@@ -190,74 +216,138 @@ export function offsetLatLon(
   };
 }
 
+function computeVerticalFovDeg(hfovDeg: number, width: number, height: number): number {
+  const aspect = width > 0 && height > 0 ? width / height : 16 / 9;
+  const tanHalfH = Math.tan((Math.max(12, Math.min(120, hfovDeg)) * 0.5) * DEG2RAD);
+  const vfov = 2 * Math.atan(tanHalfH / aspect) * RAD2DEG;
+  return Math.max(24, Math.min(62, vfov));
+}
+
 function lerpCamera(a: ReplayCameraState, b: ReplayCameraState, t: number): ReplayCameraState {
   return {
-    lat: lerp(a.lat, b.lat, t),
-    lon: lerp(a.lon, b.lon, t),
-    zoom: lerp(a.zoom, b.zoom, t),
-    pitch: lerp(a.pitch, b.pitch, t),
+    eyeLat: lerp(a.eyeLat, b.eyeLat, t),
+    eyeLon: lerp(a.eyeLon, b.eyeLon, t),
+    eyeAltM: lerp(a.eyeAltM, b.eyeAltM, t),
+    groundAltM: lerp(a.groundAltM, b.groundAltM, t),
     bearing: lerpAngleDeg(a.bearing, b.bearing, t),
+    pitch: lerp(a.pitch, b.pitch, t),
+    roll: lerp(a.roll, b.roll, t),
+    vfovDeg: lerp(a.vfovDeg, b.vfovDeg, t),
+    firstPersonWeight: lerp(a.firstPersonWeight, b.firstPersonWeight, t),
   };
 }
 
+/**
+ * Computes a dramatic 3D aerial overview eye position framing the entire hike route.
+ */
 function computeRouteOverview(samples: ReplayPathSample[], fallbackYaw: number): ReplayCameraState {
   if (samples.length === 0) {
-    return { lat: 27.9685, lon: -15.6114, zoom: 13.4, pitch: 56, bearing: fallbackYaw };
+    return {
+      eyeLat: 27.958,
+      eyeLon: -15.6114,
+      eyeAltM: 2500,
+      groundAltM: 1800,
+      bearing: fallbackYaw,
+      pitch: 56,
+      roll: 0,
+      vfovDeg: CHASE_VFOV_DEG,
+      firstPersonWeight: 0,
+    };
   }
 
   let minLat = Infinity;
   let maxLat = -Infinity;
   let minLon = Infinity;
   let maxLon = -Infinity;
+  let maxAlt = -Infinity;
+  let sumAlt = 0;
 
   for (const s of samples) {
     if (s.lat < minLat) minLat = s.lat;
     if (s.lat > maxLat) maxLat = s.lat;
     if (s.lon < minLon) minLon = s.lon;
     if (s.lon > maxLon) maxLon = s.lon;
+    if (s.altM > maxAlt) maxAlt = s.altM;
+    sumAlt += s.altM;
   }
 
   const centerLat = (minLat + maxLat) * 0.5;
   const centerLon = (minLon + maxLon) * 0.5;
-  const spanM = Math.max(
-    220,
-    haversineDistanceM(minLat, minLon, maxLat, maxLon)
+  const avgAlt = sumAlt / samples.length;
+  const spanM = Math.max(320, haversineDistanceM(minLat, minLon, maxLat, maxLon));
+  const bearing = normalizeAngle360(fallbackYaw - 14);
+  const pitch = 56; // 34° below horizontal
+
+  // Pull camera eye behind and above the route centroid so the entire trail fills the frame
+  const standOffM = Math.max(480, Math.min(6200, spanM * 0.92));
+  const eyeHeightAboveCenterM = standOffM * Math.tan((90 - pitch) * DEG2RAD);
+  const eyePos = offsetLatLon(centerLat, centerLon, bearing + 180, standOffM);
+  const eyeAltM = Math.max(avgAlt + eyeHeightAboveCenterM, maxAlt + 180);
+
+  return {
+    eyeLat: eyePos.lat,
+    eyeLon: eyePos.lon,
+    eyeAltM,
+    groundAltM: avgAlt,
+    bearing,
+    pitch,
+    roll: 0,
+    vfovDeg: CHASE_VFOV_DEG,
+    firstPersonWeight: 0,
+  };
+}
+
+/**
+ * Computes the gimbal-smoothed drone chase camera floating smoothly behind and above the trail.
+ */
+function computeChaseCamera(sample: ReplayPathSample): ReplayCameraState {
+  const standOffBehindM = 235;
+  const altitudeAboveTrailM = 135;
+  const pitch = 63; // 27° below horizontal -> beacon sits cleanly in lower-mid frame with ridges ahead
+  const eyePos = offsetLatLon(
+    sample.gimbalLat,
+    sample.gimbalLon,
+    sample.gimbalHeadingDeg + 180,
+    standOffBehindM
   );
-
-  // Calibrated for portrait mobile & desktop 3D tilted view so the full route fits cleanly
-  const zoom = Math.max(10.8, Math.min(14.8, 15.6 - Math.log2(spanM / 280)));
   return {
-    lat: centerLat,
-    lon: centerLon,
-    zoom,
-    pitch: 56,
-    bearing: normalizeAngle360(fallbackYaw - 12),
+    eyeLat: eyePos.lat,
+    eyeLon: eyePos.lon,
+    eyeAltM: sample.gimbalAltM + altitudeAboveTrailM,
+    groundAltM: sample.gimbalAltM,
+    bearing: sample.gimbalHeadingDeg,
+    pitch,
+    roll: 0,
+    vfovDeg: CHASE_VFOV_DEG,
+    firstPersonWeight: 0,
   };
 }
 
-function computeChaseCamera(sample: ReplayPathSample, totalDistM: number): ReplayCameraState {
-  // Look slightly ahead of the beacon so the moving dot sits in the lower-third foreground
-  const lookAheadM = Math.max(45, Math.min(95, totalDistM * 0.045));
-  const target = offsetLatLon(sample.lat, sample.lon, sample.headingDeg, lookAheadM);
+/**
+ * Computes the exact first-person virtual camera sitting AT the hiker's GPS location
+ * and rotated to the exact compass heading, vertical tilt, roll, and lens FOV of the picture/video.
+ */
+function computeFirstPersonStopCamera(
+  lat: number,
+  lon: number,
+  groundAltM: number,
+  yawDeg: number,
+  cameraPitchDeg: number,
+  rollDeg: number,
+  vfovDeg: number
+): ReplayCameraState {
+  // MapLibre pitch: 90° = level horizon, >90° = looking upward at peaks, <90° = looking down valley
+  const maplibrePitch = Math.max(58, Math.min(112, 90 + cameraPitchDeg));
   return {
-    lat: target.lat,
-    lon: target.lon,
-    zoom: 15.05,
-    pitch: 64,
-    bearing: sample.headingDeg,
-  };
-}
-
-function computeStopFocusCamera(lat: number, lon: number, yawDeg: number): ReplayCameraState {
-  // Position center just slightly forward along the camera heading so the stop & glowing FOV cone
-  // frame the exact mountain direction before cross-fading to the media.
-  const target = offsetLatLon(lat, lon, yawDeg, 55);
-  return {
-    lat: target.lat,
-    lon: target.lon,
-    zoom: 16.05,
-    pitch: 74,
+    eyeLat: lat,
+    eyeLon: lon,
+    eyeAltM: groundAltM + STOP_EYE_HEIGHT_M,
+    groundAltM,
     bearing: normalizeAngle360(yawDeg),
+    pitch: maplibrePitch,
+    roll: Math.max(-15, Math.min(15, rollDeg)),
+    vfovDeg,
+    firstPersonWeight: 1,
   };
 }
 
@@ -269,6 +359,10 @@ function samplePathAtDistance(samples: ReplayPathSample[], distM: number): Repla
       lat: 27.9685,
       lon: -15.6114,
       headingDeg: 0,
+      gimbalLat: 27.9685,
+      gimbalLon: -15.6114,
+      gimbalAltM: 1800,
+      gimbalHeadingDeg: 0,
       elapsedSec: 0,
       clockTimeMs: null,
     };
@@ -277,7 +371,6 @@ function samplePathAtDistance(samples: ReplayPathSample[], distM: number): Repla
   const last = samples[samples.length - 1];
   if (distM >= last.distM) return last;
 
-  // Binary search for segment containing distM
   let lo = 0;
   let hi = samples.length - 1;
   while (lo + 1 < hi) {
@@ -302,14 +395,21 @@ function samplePathAtDistance(samples: ReplayPathSample[], distM: number): Repla
     lat: lerp(a.lat, b.lat, t),
     lon: lerp(a.lon, b.lon, t),
     headingDeg: lerpAngleDeg(a.headingDeg, b.headingDeg, t),
+    gimbalLat: lerp(a.gimbalLat, b.gimbalLat, t),
+    gimbalLon: lerp(a.gimbalLon, b.gimbalLon, t),
+    gimbalAltM: lerp(a.gimbalAltM, b.gimbalAltM, t),
+    gimbalHeadingDeg: lerpAngleDeg(a.gimbalHeadingDeg, b.gimbalHeadingDeg, t),
     elapsedSec: lerp(a.elapsedSec, b.elapsedSec, t),
     clockTimeMs,
   };
 }
 
 /**
- * Builds a deterministic, scrubbable cinematic replay timeline from the reconstructed hike route
- * and chronologically ordered viewpoints.
+ * Builds a deterministic, scrubbable cinematic replay timeline with:
+ * - Wide Gaussian gimbal smoothing along the trail (so switchbacks glide smoothly)
+ * - Exact first-person dive-in to each photo/video's GPS location, yaw, pitch, roll & lens FOV
+ * - < 15 m stop clustering for direct media cross-fades
+ * - Seamless video end-orientation alignment & zoom-out
  */
 export function buildReplayTimeline(
   viewpoints: Viewpoint[],
@@ -319,26 +419,28 @@ export function buildReplayTimeline(
   const travelSpeedMps = options?.travelSpeedMps ?? 100;
   const photoHoldSec = options?.photoHoldSec ?? 4.0;
   const clusterDistanceM = options?.clusterDistanceM ?? 15;
-  const introDurationSec = options?.introDurationSec ?? 1.5;
-  const zoomInDurationSec = options?.zoomInDurationSec ?? 1.6;
-  const zoomOutDurationSec = options?.zoomOutDurationSec ?? 1.5;
+  const introDurationSec = options?.introDurationSec ?? 1.6;
+  const zoomInDurationSec = options?.zoomInDurationSec ?? 2.0;
+  const zoomOutDurationSec = options?.zoomOutDurationSec ?? 1.8;
   const finaleDurationSec = options?.finaleDurationSec ?? 2.6;
 
   const vpById = new Map<string, Viewpoint>();
   for (const vp of viewpoints) vpById.set(vp.id, vp);
 
-  // Build ordered stop items aligned with hikeRoute.stats.stopMarkers
   const stopItems: ReplayStopItem[] = [];
   for (const marker of hikeRoute.stats.stopMarkers) {
     const vp = vpById.get(marker.viewpointId);
     if (!vp) continue;
     const aspect = vp.width > 0 && vp.height > 0 ? vp.width / vp.height : 16 / 9;
     const startYawDeg = normalizeAngle360(vp.calibration.startYawDeg);
+    const startPitchDeg = vp.calibration.basePitchDeg;
     let endYawDeg = startYawDeg;
+    let endPitchDeg = startPitchDeg;
 
     if (vp.source === 'video' || vp.source === 'demo') {
       const endPose = evaluateCameraPose(vp.calibration, vp.durationSec, vp.durationSec, aspect);
       endYawDeg = normalizeAngle360(endPose.yawDeg);
+      endPitchDeg = endPose.pitchDeg;
     }
 
     const mediaDurationSec =
@@ -358,8 +460,12 @@ export function buildReplayTimeline(
       lon: marker.lon,
       recordedAtMs: Number.isFinite(parsedMs) ? parsedMs : null,
       startYawDeg,
+      startPitchDeg,
       endYawDeg,
+      endPitchDeg,
+      rollDeg: vp.calibration.rollDeg,
       hfovDeg: vp.calibration.hfovDeg,
+      vfovDeg: computeVerticalFovDeg(vp.calibration.hfovDeg, vp.width, vp.height),
       mediaDurationSec,
     });
   }
@@ -389,39 +495,66 @@ export function buildReplayTimeline(
     });
   }
 
-  // Build smoothed path samples with heading & interpolated elapsed/clock timestamps
+  // Build path samples with raw local heading first, then apply wide Gaussian gimbal smoothing!
   const rawProfile = hikeRoute.stats.profile;
   const firstTimeMs = stopItems.find((s) => s.recordedAtMs !== null)?.recordedAtMs ?? null;
+  const timedStops = stopItems.filter((s) => s.recordedAtMs !== null);
+
+  const rawHeadings: number[] = rawProfile.map((pt, i) => {
+    const prev = rawProfile[Math.max(0, i - 1)];
+    const next = rawProfile[Math.min(rawProfile.length - 1, i + 1)];
+    if (haversineDistanceM(prev.lat, prev.lon, next.lat, next.lon) >= 0.5) {
+      return bearingBetween(prev.lat, prev.lon, next.lat, next.lon);
+    }
+    if (i > 0) return bearingBetween(rawProfile[i - 1].lat, rawProfile[i - 1].lon, pt.lat, pt.lon);
+    return stopItems[0]?.startYawDeg ?? 0;
+  });
+
+  // Wide Gaussian gimbal kernel: sigmaPos = 140m, sigmaHeading = 190m (biased slightly forward)
+  const sigmaPosM = 140;
+  const sigmaHeadingM = 190;
+  const twoSigmaPosSq = 2 * sigmaPosM * sigmaPosM;
+  const twoSigmaHdgSq = 2 * sigmaHeadingM * sigmaHeadingM;
 
   const samples: ReplayPathSample[] = rawProfile.map((pt, i) => {
-    // Smoothed forward heading using a +/- 3 sample look-ahead window
+    let wPosSum = 0;
+    let gLat = 0;
+    let gLon = 0;
+    let gAlt = 0;
+
     let sinSum = 0;
     let cosSum = 0;
-    const lookBack = Math.max(0, i - 1);
-    const lookFwd = Math.min(rawProfile.length - 1, i + 4);
-    for (let k = lookBack; k < lookFwd; k++) {
-      const a = rawProfile[k];
-      const b = rawProfile[k + 1];
-      const segM = haversineDistanceM(a.lat, a.lon, b.lat, b.lon);
-      if (segM < 0.5) continue;
-      const weight = k >= i ? 1.4 : 0.6;
-      const brg = bearingBetween(a.lat, a.lon, b.lat, b.lon) * DEG2RAD;
-      sinSum += Math.sin(brg) * segM * weight;
-      cosSum += Math.cos(brg) * segM * weight;
+
+    for (let j = 0; j < rawProfile.length; j++) {
+      const d = rawProfile[j].distM - pt.distM;
+      if (Math.abs(d) > 650) continue;
+
+      const wPos = Math.exp(-(d * d) / twoSigmaPosSq);
+      wPosSum += wPos;
+      gLat += rawProfile[j].lat * wPos;
+      gLon += rawProfile[j].lon * wPos;
+      gAlt += rawProfile[j].altM * wPos;
+
+      // Bias heading look-ahead by +70m so the gimbal naturally turns into upcoming curves
+      const dAhead = d - 70;
+      const wHdg = Math.exp(-(dAhead * dAhead) / twoSigmaHdgSq);
+      const rad = rawHeadings[j] * DEG2RAD;
+      sinSum += Math.sin(rad) * wHdg;
+      cosSum += Math.cos(rad) * wHdg;
     }
 
-    let headingDeg = stopItems[0]?.startYawDeg ?? 0;
-    if (Math.hypot(sinSum, cosSum) > 1e-6) {
-      headingDeg = normalizeAngle360(Math.atan2(sinSum, cosSum) * RAD2DEG);
-    } else if (i > 0) {
-      headingDeg = bearingBetween(rawProfile[i - 1].lat, rawProfile[i - 1].lon, pt.lat, pt.lon);
-    }
+    const gimbalLat = wPosSum > 0 ? gLat / wPosSum : pt.lat;
+    const gimbalLon = wPosSum > 0 ? gLon / wPosSum : pt.lon;
+    const gimbalAltM = wPosSum > 0 ? gAlt / wPosSum : pt.altM;
+    const gimbalHeadingDeg =
+      Math.hypot(sinSum, cosSum) > 1e-6
+        ? normalizeAngle360(Math.atan2(sinSum, cosSum) * RAD2DEG)
+        : rawHeadings[i];
 
     // Interpolate real clock timestamp & elapsed duration between surrounding stops
     let clockTimeMs: number | null = null;
     let elapsedSec = pt.distM / 1.15;
 
-    const timedStops = stopItems.filter((s) => s.recordedAtMs !== null);
     if (timedStops.length >= 2 && firstTimeMs !== null) {
       let left = timedStops[0];
       let right = timedStops[timedStops.length - 1];
@@ -452,13 +585,16 @@ export function buildReplayTimeline(
       altM: pt.altM,
       lat: pt.lat,
       lon: pt.lon,
-      headingDeg,
+      headingDeg: rawHeadings[i],
+      gimbalLat,
+      gimbalLon,
+      gimbalAltM,
+      gimbalHeadingDeg,
       elapsedSec,
       clockTimeMs,
     };
   });
 
-  // Ensure at least one sample exists for single-stop hikes
   if (samples.length === 0 && stopItems.length > 0) {
     const s0 = stopItems[0];
     samples.push({
@@ -467,22 +603,24 @@ export function buildReplayTimeline(
       lat: s0.lat,
       lon: s0.lon,
       headingDeg: s0.startYawDeg,
+      gimbalLat: s0.lat,
+      gimbalLon: s0.lon,
+      gimbalAltM: s0.altM,
+      gimbalHeadingDeg: s0.startYawDeg,
       elapsedSec: 0,
       clockTimeMs: s0.recordedAtMs,
     });
   }
 
   const totalDistanceM = samples.length > 0 ? samples[samples.length - 1].distM : 0;
-  const totalElapsedSec =
-    samples.length > 0 ? samples[samples.length - 1].elapsedSec : 0;
-  const overviewCamera = computeRouteOverview(samples, samples[0]?.headingDeg ?? 0);
+  const totalElapsedSec = samples.length > 0 ? samples[samples.length - 1].elapsedSec : 0;
+  const overviewCamera = computeRouteOverview(samples, samples[0]?.gimbalHeadingDeg ?? 0);
 
-  // Assemble deterministic sequential timeline segments
   const segments: ReplaySegment[] = [];
   const stopTimelineTicks: ReplayTimelinePlan['stopTimelineTicks'] = [];
   let cursor = 0;
 
-  // 1. Intro swoop (1.5s)
+  // 1. Intro swoop
   segments.push({
     id: 'intro',
     kind: 'intro',
@@ -494,15 +632,14 @@ export function buildReplayTimeline(
   });
   cursor += introDurationSec;
 
-  // 2. Per-cluster travel -> zoom-in -> media(s) -> zoom-out
+  // 2. Per-cluster travel -> first-person zoom-in -> media(s) -> zoom-out
   for (let c = 0; c < clusters.length; c++) {
     const cluster = clusters[c];
 
     if (c > 0) {
       const prevCluster = clusters[c - 1];
       const legDistM = Math.max(0, cluster.distM - prevCluster.distM);
-      // Constant ~100 m/s ground speed with a gentle 1.2s minimum glide for very short legs
-      const travelSec = Math.max(1.2, Math.min(28, legDistM / travelSpeedMps));
+      const travelSec = Math.max(1.4, Math.min(28, legDistM / travelSpeedMps));
       segments.push({
         id: `travel-${c}`,
         kind: 'travel',
@@ -515,7 +652,6 @@ export function buildReplayTimeline(
       cursor += travelSec;
     }
 
-    // Zoom-in & orientation FOV light-up
     segments.push({
       id: `zoom-in-${c}`,
       kind: 'zoom-in',
@@ -527,14 +663,13 @@ export function buildReplayTimeline(
     });
     cursor += zoomInDurationSec;
 
-    // One media segment per stop in the cluster (< 15m stops cross-fade directly!)
     for (let s = 0; s < cluster.stops.length; s++) {
       const stop = cluster.stops[s];
       stopTimelineTicks.push({
         stopNumber: stop.stopNumber,
         viewpointId: stop.viewpoint.id,
         timeSec: cursor,
-        fraction: 0, // filled after totalDurationSec is known
+        fraction: 0,
       });
 
       segments.push({
@@ -550,7 +685,6 @@ export function buildReplayTimeline(
       cursor += stop.mediaDurationSec;
     }
 
-    // Zoom-out from exitStop position & end orientation (video endYawDeg or photo yaw)
     segments.push({
       id: `zoom-out-${c}`,
       kind: 'zoom-out',
@@ -593,8 +727,8 @@ export function buildReplayTimeline(
 }
 
 /**
- * Evaluates the exact 3D camera pose, progressive trail cutoff, glowing FOV cone,
- * floating HUD telemetry, media crossfade, and finale state for any replay timestamp.
+ * Evaluates the exact 3D virtual camera pose, progressive trail cutoff, glowing FOV cone,
+ * floating HUD telemetry, media cross-fade, and finale state for any replay timestamp.
  */
 export function evaluateReplayFrame(
   plan: ReplayTimelinePlan,
@@ -603,7 +737,6 @@ export function evaluateReplayFrame(
   const timeSec = Math.max(0, Math.min(plan.totalDurationSec, rawTimeSec));
   const fraction = clamp01(timeSec / plan.totalDurationSec);
 
-  // Locate active segment
   let seg = plan.segments[plan.segments.length - 1];
   for (let i = 0; i < plan.segments.length; i++) {
     const candidate = plan.segments[i];
@@ -618,7 +751,6 @@ export function evaluateReplayFrame(
   const cluster = plan.clusters[seg.clusterIndex] ?? plan.clusters[0];
   const isLastCluster = seg.clusterIndex >= plan.clusters.length - 1;
 
-  // Base fallback values
   let camera = plan.overviewCamera;
   let traveledDistM = seg.toDistM;
   let beaconVisible = true;
@@ -651,77 +783,96 @@ export function evaluateReplayFrame(
   if (seg.kind === 'intro') {
     traveledDistM = 0;
     const firstSample = samplePathAtDistance(plan.samples, 0);
-    const targetChase = computeChaseCamera(firstSample, plan.totalDistanceM);
-    const e = easeInOutCubic(u);
-    camera = lerpCamera(plan.overviewCamera, targetChase, e);
+    const targetChase = computeChaseCamera(firstSample);
+    camera = lerpCamera(plan.overviewCamera, targetChase, easeInOutCubic(u));
     hudOpacity = lerp(0.85, 1, easeOutCubic(clamp01(u / 0.45)));
   } else if (seg.kind === 'travel') {
     traveledDistM = lerp(seg.fromDistM, seg.toDistM, u);
     const sample = samplePathAtDistance(plan.samples, traveledDistM);
-    camera = computeChaseCamera(sample, plan.totalDistanceM);
+    camera = computeChaseCamera(sample);
     hudOpacity = 1;
   } else if (seg.kind === 'zoom-in' && cluster) {
     traveledDistM = cluster.distM;
     const sample = samplePathAtDistance(plan.samples, traveledDistM);
-    const fromCam = computeChaseCamera(sample, plan.totalDistanceM);
-    const toCam = computeStopFocusCamera(
-      cluster.entryStop.lat,
-      cluster.entryStop.lon,
-      cluster.entryStop.startYawDeg
+    const fromCam = computeChaseCamera(sample);
+    const entry = cluster.entryStop;
+    const toCam = computeFirstPersonStopCamera(
+      entry.lat,
+      entry.lon,
+      entry.altM,
+      entry.startYawDeg,
+      entry.startPitchDeg,
+      entry.rollDeg,
+      entry.vfovDeg
     );
-    const e = easeInOutCubic(u);
+
+    // Smooth quintic descent directly down into the photo's exact GPS spot & rotation
+    const e = easeInOutQuint(u);
     camera = lerpCamera(fromCam, toCam, e);
 
-    // Light up the directional FOV orientation cone as the camera locks onto the stop
-    const coneAlpha = easeOutCubic(clamp01((u - 0.18) / 0.52));
+    // Light up the directional FOV orientation cone as we dive in, then soften right as we reach eye level
+    const coneIn = easeOutCubic(clamp01((u - 0.1) / 0.35));
+    const coneOut = 1 - easeInOutCubic(clamp01((u - 0.72) / 0.26));
+    const coneAlpha = coneIn * Math.max(0.25, coneOut);
     fovCone = {
       visible: coneAlpha > 0.01,
-      lat: cluster.entryStop.lat,
-      lon: cluster.entryStop.lon,
-      yawDeg: cluster.entryStop.startYawDeg,
-      hfovDeg: cluster.entryStop.hfovDeg,
+      lat: entry.lat,
+      lon: entry.lon,
+      yawDeg: entry.startYawDeg,
+      hfovDeg: entry.hfovDeg,
       opacity: coneAlpha,
-      pulse: clamp01((u - 0.25) / 0.75),
+      pulse: clamp01((u - 0.12) / 0.7),
       isExitCone: false,
     };
 
-    // Fade HUD out completely right before the media cross-fade begins
-    hudOpacity = 1 - easeInOutCubic(clamp01((u - 0.6) / 0.36));
-    activeStopNumber = cluster.entryStop.stopNumber;
+    // Hide the hiker dot once the camera drops into first-person so it doesn't sit right in front of the lens
+    beaconVisible = u < 0.72;
+    hudOpacity = 1 - easeInOutCubic(clamp01((u - 0.52) / 0.38));
+    activeStopNumber = entry.stopNumber;
   } else if (seg.kind === 'media' && cluster) {
     const idx = seg.stopIndexInCluster ?? 0;
     const stop = cluster.stops[idx] ?? cluster.entryStop;
     const prevStop = idx > 0 ? cluster.stops[idx - 1] : null;
     const isLastInCluster = idx === cluster.stops.length - 1;
     const stopElapsedSec = Math.max(0, timeSec - seg.startSec);
-    const fadeInDur = Math.min(0.48, stop.mediaDurationSec * 0.25);
-    const fadeAlpha = easeOutCubic(clamp01(stopElapsedSec / fadeInDur));
+    // Longer, cinema-smooth 0.65s fade-in over the exact aligned 3D mountain view!
+    const fadeInDur = Math.min(0.65, stop.mediaDurationSec * 0.28);
+    const fadeAlpha = easeInOutCubic(clamp01(stopElapsedSec / fadeInDur));
 
     traveledDistM = cluster.distM;
     hudOpacity = 0;
     beaconVisible = false;
     activeStopNumber = stop.stopNumber;
 
-    // Behind the opaque fullscreen media, pre-align the 3D map to the exit stop's
-    // ending position & ending orientation (crucial for videos that pan to a new heading!)
-    const alignedToExit = isLastInCluster && stopElapsedSec >= fadeInDur;
+    // Behind the opaque media, silently rotate the 3D virtual camera in-place to the video's
+    // exact ending position & ending orientation (endYawDeg, endPitchDeg) so zoom-out starts there!
+    const alignedToExit = isLastInCluster && stopElapsedSec >= fadeInDur + 0.08;
     const bgStop = alignedToExit ? cluster.exitStop : cluster.entryStop;
-    const bgYaw = alignedToExit ? cluster.exitStop.endYawDeg : cluster.entryStop.startYawDeg;
+    const bgYaw = alignedToExit ? bgStop.endYawDeg : bgStop.startYawDeg;
+    const bgPitch = alignedToExit ? bgStop.endPitchDeg : bgStop.startPitchDeg;
 
-    camera = computeStopFocusCamera(bgStop.lat, bgStop.lon, bgYaw);
+    camera = computeFirstPersonStopCamera(
+      bgStop.lat,
+      bgStop.lon,
+      bgStop.altM,
+      bgYaw,
+      bgPitch,
+      bgStop.rollDeg,
+      bgStop.vfovDeg
+    );
+
     fovCone = {
       visible: true,
       lat: bgStop.lat,
       lon: bgStop.lon,
       yawDeg: bgYaw,
       hfovDeg: bgStop.hfovDeg,
-      opacity: 1,
+      opacity: alignedToExit ? 0.55 : 0.25,
       pulse: 1,
       isExitCone: alignedToExit && bgStop.viewpoint.source === 'video',
     };
 
-    const kenBurnsScale =
-      stop.viewpoint.source === 'photo' ? lerp(1.0, 1.035, u) : 1.0;
+    const kenBurnsScale = stop.viewpoint.source === 'photo' ? lerp(1.0, 1.032, u) : 1.0;
 
     media = {
       activeStop: stop,
@@ -734,66 +885,79 @@ export function evaluateReplayFrame(
     };
   } else if (seg.kind === 'zoom-out' && cluster) {
     traveledDistM = cluster.distM;
-    const exitStop = cluster.exitStop;
-    const fromCam = computeStopFocusCamera(exitStop.lat, exitStop.lon, exitStop.endYawDeg);
+    const exit = cluster.exitStop;
+    const fromCam = computeFirstPersonStopCamera(
+      exit.lat,
+      exit.lon,
+      exit.altM,
+      exit.endYawDeg,
+      exit.endPitchDeg,
+      exit.rollDeg,
+      exit.vfovDeg
+    );
 
-    // Target camera is the next leg's chase-cam (or an intermediate pull-back before finale)
     const sample = samplePathAtDistance(plan.samples, traveledDistM);
     const nextCam = isLastCluster
       ? lerpCamera(fromCam, plan.overviewCamera, 0.35)
-      : computeChaseCamera(sample, plan.totalDistanceM);
+      : computeChaseCamera(sample);
 
-    // Phase A (u: 0 -> 0.30): fade media out cleanly revealing the aligned 3D exit orientation + lit FOV cone
-    // Phase B (u: 0.22 -> 1.0): smoothly zoom out & swing back into the chase-cam
-    const mediaFadeOut = 1 - easeInOutCubic(clamp01(u / 0.3));
-    const camProgress = easeInOutCubic(clamp01((u - 0.18) / 0.82));
+    // Phase A (u: 0 -> 0.34): smoothly dissolve media out revealing the exact 3D end orientation
+    // Phase B (u: 0.22 -> 1.0): smoothly lift out of first-person back into the gimbal chase-cam
+    const mediaFadeOut = 1 - easeInOutCubic(clamp01(u / 0.34));
+    const camProgress = easeInOutQuint(clamp01((u - 0.2) / 0.8));
     camera = lerpCamera(fromCam, nextCam, camProgress);
 
-    const coneFadeOut = 1 - easeInOutCubic(clamp01((u - 0.25) / 0.5));
+    const coneFadeOut = 1 - easeInOutCubic(clamp01((u - 0.3) / 0.5));
     fovCone = {
       visible: coneFadeOut > 0.01,
-      lat: exitStop.lat,
-      lon: exitStop.lon,
-      yawDeg: exitStop.endYawDeg,
-      hfovDeg: exitStop.hfovDeg,
-      opacity: coneFadeOut,
+      lat: exit.lat,
+      lon: exit.lon,
+      yawDeg: exit.endYawDeg,
+      hfovDeg: exit.hfovDeg,
+      opacity: 0.8 * coneFadeOut,
       pulse: 1,
-      isExitCone: exitStop.viewpoint.source === 'video',
+      isExitCone: exit.viewpoint.source === 'video',
     };
 
     if (mediaFadeOut > 0.01) {
       media = {
-        activeStop: exitStop,
+        activeStop: exit,
         prevStop: null,
         opacity: mediaFadeOut,
         crossfadeAlpha: 1,
-        stopElapsedSec: exitStop.mediaDurationSec,
-        stopDurationSec: exitStop.mediaDurationSec,
-        kenBurnsScale: exitStop.viewpoint.source === 'photo' ? 1.035 : 1.0,
+        stopElapsedSec: exit.mediaDurationSec,
+        stopDurationSec: exit.mediaDurationSec,
+        kenBurnsScale: exit.viewpoint.source === 'photo' ? 1.032 : 1.0,
       };
     }
 
-    hudOpacity = isLastCluster ? 0 : easeOutCubic(clamp01((u - 0.38) / 0.45));
-    beaconVisible = u > 0.22;
-    activeStopNumber = exitStop.stopNumber;
+    hudOpacity = isLastCluster ? 0 : easeOutCubic(clamp01((u - 0.42) / 0.45));
+    beaconVisible = u > 0.36;
+    activeStopNumber = exit.stopNumber;
   } else if (seg.kind === 'finale') {
     traveledDistM = plan.totalDistanceM;
     const lastCluster = plan.clusters[plan.clusters.length - 1];
     const startCam = lastCluster
       ? lerpCamera(
-          computeStopFocusCamera(
+          computeFirstPersonStopCamera(
             lastCluster.exitStop.lat,
             lastCluster.exitStop.lon,
-            lastCluster.exitStop.endYawDeg
+            lastCluster.exitStop.altM,
+            lastCluster.exitStop.endYawDeg,
+            lastCluster.exitStop.endPitchDeg,
+            lastCluster.exitStop.rollDeg,
+            lastCluster.exitStop.vfovDeg
           ),
           plan.overviewCamera,
           0.35
         )
       : plan.overviewCamera;
 
+    // Gentle panoramic orbital pull-out around the route centroid
+    const endBearing = normalizeAngle360(plan.overviewCamera.bearing + 20);
     const endOverview: ReplayCameraState = {
       ...plan.overviewCamera,
-      bearing: normalizeAngle360(plan.overviewCamera.bearing + 20),
+      bearing: endBearing,
     };
 
     camera = lerpCamera(startCam, endOverview, easeInOutCubic(u));

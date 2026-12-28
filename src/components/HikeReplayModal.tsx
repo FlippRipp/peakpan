@@ -22,7 +22,10 @@ import { evaluateCameraPose } from '../engine/geo';
 import {
   buildReplayTimeline,
   evaluateReplayFrame,
+  lerp,
+  lerpAngleDeg,
   offsetLatLon,
+  type ReplayCameraState,
   type ReplayFrameState,
   type ReplayStopItem,
 } from '../engine/replayTimeline';
@@ -58,6 +61,71 @@ function formatClockTime(clockMs: number | null): string | null {
   const d = new Date(clockMs);
   if (Number.isNaN(d.getTime())) return null;
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+/**
+ * Downscales a full-resolution camera JPEG (e.g. 14MB 50MP Pixel photo) to fit inside
+ * a single <=1920px GPU texture, exports a lightweight Blob URL, and runs img.decode()
+ * ahead of playback. This eliminates progressive scanline loading, snapping, and
+ * Android Chrome GPU texture-tile black seam lines during smooth opacity/Ken Burns fades.
+ */
+async function predecodePhotoAsset(
+  sourceUrl: string,
+  maxLongEdge: number
+): Promise<{ url: string; objectUrl: boolean; warmImg: HTMLImageElement }> {
+  const rawImg = new Image();
+  rawImg.decoding = 'async';
+  rawImg.src = sourceUrl;
+  try {
+    await rawImg.decode();
+  } catch {
+    await new Promise<void>((resolve, reject) => {
+      rawImg.onload = () => resolve();
+      rawImg.onerror = () => reject(new Error('Image load failed'));
+    });
+  }
+
+  const nw = rawImg.naturalWidth || 1920;
+  const nh = rawImg.naturalHeight || 1080;
+  const longEdge = Math.max(nw, nh);
+
+  // If already small enough for a single GPU texture, reuse directly while keeping warmImg decoded
+  if (longEdge <= maxLongEdge) {
+    return { url: sourceUrl, objectUrl: false, warmImg: rawImg };
+  }
+
+  const scale = maxLongEdge / longEdge;
+  const tw = Math.max(2, Math.round(nw * scale));
+  const th = Math.max(2, Math.round(nh * scale));
+
+  const canvas = document.createElement('canvas');
+  canvas.width = tw;
+  canvas.height = th;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) {
+    return { url: sourceUrl, objectUrl: false, warmImg: rawImg };
+  }
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(rawImg, 0, 0, tw, th);
+
+  const blob = await new Promise<Blob | null>((resolve) =>
+    canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.92)
+  );
+  if (!blob) {
+    return { url: sourceUrl, objectUrl: false, warmImg: rawImg };
+  }
+
+  const blobUrl = URL.createObjectURL(blob);
+  const warmImg = new Image();
+  warmImg.decoding = 'sync';
+  warmImg.src = blobUrl;
+  try {
+    await warmImg.decode();
+  } catch {
+    // ignore; image is already local blob
+  }
+  return { url: blobUrl, objectUrl: true, warmImg };
 }
 
 function buildConeGeoJson(
@@ -251,6 +319,31 @@ const DemoReplayFrame: React.FC<{
   return <canvas ref={canvasRef} className="replay-media-canvas" />;
 };
 
+function dampCameraPose(
+  prev: ReplayCameraState,
+  target: ReplayCameraState,
+  dt: number,
+  phase: ReplayFrameState['phase']
+): ReplayCameraState {
+  // Silky low-pass gimbal spring during aerial trail flight; tighter precision lock on first-person dive-in/out
+  const posRate = phase === 'travel' ? 3.4 : 11.0;
+  const angRate = phase === 'travel' ? 2.6 : 11.0;
+  const aPos = 1 - Math.exp(-posRate * dt);
+  const aAng = 1 - Math.exp(-angRate * dt);
+
+  return {
+    eyeLat: lerp(prev.eyeLat, target.eyeLat, aPos),
+    eyeLon: lerp(prev.eyeLon, target.eyeLon, aPos),
+    eyeAltM: lerp(prev.eyeAltM, target.eyeAltM, aPos),
+    groundAltM: lerp(prev.groundAltM, target.groundAltM, aPos),
+    bearing: lerpAngleDeg(prev.bearing, target.bearing, aAng),
+    pitch: lerp(prev.pitch, target.pitch, aAng),
+    roll: lerp(prev.roll, target.roll, aAng),
+    vfovDeg: lerp(prev.vfovDeg, target.vfovDeg, aAng),
+    firstPersonWeight: lerp(prev.firstPersonWeight, target.firstPersonWeight, aPos),
+  };
+}
+
 export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
   viewpoints,
   hikeRoute,
@@ -274,13 +367,18 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
   const [basemap, setBasemap] = useState<'satellite' | 'topo'>('satellite');
   const [controlsVisible, setControlsVisible] = useState(true);
   const [frame, setFrame] = useState<ReplayFrameState>(() => evaluateReplayFrame(plan, 0));
+  const [decodedPhotoMap, setDecodedPhotoMap] = useState<Record<string, string>>({});
 
   const replayTimeRef = useRef<number>(0);
   const isPlayingRef = useRef<boolean>(true);
   const speedRef = useRef<number>(1);
+  const dampedCamRef = useRef<ReplayCameraState | null>(null);
+  const lastVfovRef = useRef<number>(42);
   const lastAppliedBgKeyRef = useRef<string>('');
   const lastTraveledKeyRef = useRef<string>('');
   const lastConeKeyRef = useRef<string>('');
+  const decodedPhotoRef = useRef<Record<string, string>>({});
+  const warmImagesRef = useRef<Map<string, HTMLImageElement>>(new Map());
   const hideTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -293,6 +391,65 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
       videoRef.current.playbackRate = REPLAY_SPEEDS[speedIdx];
     }
   }, [speedIdx]);
+
+  // Pre-decode & single-texture downscale all photos in chronological order ahead of camera arrival!
+  useEffect(() => {
+    let cancelled = false;
+    const createdBlobUrls: string[] = [];
+    const warmMap = warmImagesRef.current;
+
+    const photoStops: ReplayStopItem[] = [];
+    for (const c of plan.clusters) {
+      for (const s of c.stops) {
+        if (s.viewpoint.source === 'photo' && s.viewpoint.imageUrl) {
+          photoStops.push(s);
+        }
+      }
+    }
+
+    if (photoStops.length === 0) return;
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const maxLongEdge = Math.min(
+      1920,
+      Math.max(1080, Math.round(Math.max(window.innerWidth, window.innerHeight) * dpr))
+    );
+
+    (async () => {
+      for (const stop of photoStops) {
+        if (cancelled) break;
+        const srcUrl = stop.viewpoint.imageUrl!;
+        try {
+          const asset = await predecodePhotoAsset(srcUrl, maxLongEdge);
+          if (cancelled) {
+            if (asset.objectUrl) URL.revokeObjectURL(asset.url);
+            break;
+          }
+          if (asset.objectUrl) createdBlobUrls.push(asset.url);
+          warmMap.set(stop.viewpoint.id, asset.warmImg);
+          decodedPhotoRef.current = {
+            ...decodedPhotoRef.current,
+            [stop.viewpoint.id]: asset.url,
+          };
+          setDecodedPhotoMap(decodedPhotoRef.current);
+        } catch {
+          // Fallback to original URL if canvas/blob fails
+          decodedPhotoRef.current = {
+            ...decodedPhotoRef.current,
+            [stop.viewpoint.id]: srcUrl,
+          };
+          setDecodedPhotoMap(decodedPhotoRef.current);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      for (const u of createdBlobUrls) URL.revokeObjectURL(u);
+      warmMap.clear();
+      decodedPhotoRef.current = {};
+    };
+  }, [plan]);
 
   // Auto-hide controls after 3.2s while playing
   const scheduleAutoHide = useCallback(() => {
@@ -333,7 +490,7 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [onClose]);
 
-  // Initialize locked fullscreen MapLibre 3D stage
+  // Initialize locked fullscreen MapLibre 3D stage with first-person 3D virtual camera support
   useEffect(() => {
     const host = mapHostRef.current;
     if (!host) return;
@@ -342,12 +499,13 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
     const map = new maplibregl.Map({
       container: host,
       style: createReplayMapStyle(terrainExaggeration),
-      center: [initialCam.lon, initialCam.lat],
-      zoom: initialCam.zoom,
+      center: [initialCam.eyeLon, initialCam.eyeLat],
+      zoom: 12.8,
       pitch: initialCam.pitch,
       bearing: initialCam.bearing,
-      maxPitch: 85,
-      interactive: false, // Locked so taps toggle cinema controls instead of panning away
+      maxPitch: 115,
+      centerClampedToGround: false, // Allows true first-person horizon & upward peak tilts (>90°)
+      interactive: false,
       attributionControl: false,
     });
 
@@ -409,7 +567,6 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
         data: { type: 'FeatureCollection', features: [] },
       });
 
-      // Subtle upcoming ghost route
       map.addLayer({
         id: 'replay-ghost-line',
         type: 'line',
@@ -422,7 +579,6 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
         },
       });
 
-      // Luminous glowing traveled trail
       map.addLayer({
         id: 'replay-traveled-glow',
         type: 'line',
@@ -460,7 +616,6 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
         },
       });
 
-      // Subtle stop dots along the trail
       map.addLayer({
         id: 'replay-stop-dots',
         type: 'circle',
@@ -474,7 +629,6 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
         },
       });
 
-      // Radiant directional FOV cone lit up on stop arrival & video exit
       map.addLayer({
         id: 'replay-fov-fill',
         type: 'fill',
@@ -508,7 +662,6 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
         },
       });
 
-      // Glowing moving hiker beacon
       map.addLayer({
         id: 'replay-beacon-halo',
         type: 'circle',
@@ -547,6 +700,7 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
       ro.disconnect();
       map.remove();
       mapRef.current = null;
+      dampedCamRef.current = null;
       setMapReady(false);
     };
   }, [plan, terrainExaggeration]);
@@ -565,30 +719,72 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
     map.triggerRepaint();
   }, [basemap, mapReady]);
 
-  // Apply evaluated ReplayFrameState to MapLibre camera & dynamic layers
+  // Apply physical 3D virtual eye camera pose & dynamic trail/FOV layers to MapLibre v6
   const syncMapToFrame = useCallback(
-    (f: ReplayFrameState, forceCamera = false) => {
+    (f: ReplayFrameState, dt = 0.016, snapCamera = false) => {
       const map = mapRef.current;
       if (!map) return;
 
       const mediaFullyOpaque = f.phase === 'media' && f.media.opacity >= 0.995;
-      const bgKey = `${f.camera.lat.toFixed(5)},${f.camera.lon.toFixed(5)},${f.camera.bearing.toFixed(1)},${f.fovCone.isExitCone ? '1' : '0'}`;
 
-      if (!mediaFullyOpaque || forceCamera || lastAppliedBgKeyRef.current !== bgKey) {
-        map.jumpTo({
-          center: [f.camera.lon, f.camera.lat],
-          zoom: f.camera.zoom,
-          pitch: f.camera.pitch,
-          bearing: f.camera.bearing,
-        });
+      // Real-time critically-damped gimbal smoothing during continuous playback; exact snap when scrubbing or opaque
+      let cam: ReplayCameraState;
+      if (snapCamera || mediaFullyOpaque || !dampedCamRef.current) {
+        cam = f.camera;
+      } else {
+        cam = dampCameraPose(dampedCamRef.current, f.camera, Math.max(0.001, dt), f.phase);
+      }
+      dampedCamRef.current = cam;
+
+      const bgKey = `${cam.eyeLat.toFixed(5)},${cam.eyeLon.toFixed(5)},${cam.eyeAltM.toFixed(1)},${cam.bearing.toFixed(1)},${cam.pitch.toFixed(1)},${f.fovCone.isExitCone ? '1' : '0'}`;
+
+      if (!mediaFullyOpaque || snapCamera || lastAppliedBgKeyRef.current !== bgKey) {
         lastAppliedBgKeyRef.current = bgKey;
+        try {
+          if (Math.abs(cam.vfovDeg - lastVfovRef.current) > 0.15) {
+            map.setVerticalFieldOfView(cam.vfovDeg);
+            lastVfovRef.current = cam.vfovDeg;
+          }
+
+          const queriedGround = mapReady ? map.queryTerrainElevation([cam.eyeLon, cam.eyeLat]) : null;
+          const groundSurfaceM =
+            queriedGround !== null && Number.isFinite(queriedGround)
+              ? queriedGround
+              : cam.groundAltM * terrainExaggeration;
+
+          // First-person stop lock sits right at hiker eye height (~5m above rendered DEM surface)
+          // while aerial chase/overview keeps >= 55m clearance above ridges under the camera.
+          const firstPersonAltM = groundSurfaceM + 5.0;
+          const aerialAltM = Math.max(groundSurfaceM + 55, cam.eyeAltM * terrainExaggeration);
+          const safeEyeAltM = lerp(aerialAltM, firstPersonAltM, cam.firstPersonWeight);
+
+          const camOpts = map.calculateCameraOptionsFromCameraLngLatAltRotation(
+            [cam.eyeLon, cam.eyeLat],
+            safeEyeAltM,
+            cam.bearing,
+            cam.pitch,
+            cam.roll
+          );
+
+          if (camOpts && camOpts.center && Number.isFinite(camOpts.zoom)) {
+            map.jumpTo(camOpts);
+          }
+        } catch {
+          // Graceful fallback before style finishes initial setup
+          map.jumpTo({
+            center: [cam.eyeLon, cam.eyeLat],
+            zoom: 14.5,
+            pitch: Math.min(82, cam.pitch),
+            bearing: cam.bearing,
+          });
+        }
       }
 
       if (!mapReady) return;
 
       // Progressive traveled trail GeoJSON (skip redundant worker serialization when stationary)
       const traveledKey = `${Math.round(f.traveledDistM)}:${f.beacon.visible ? 1 : 0}:${f.beacon.lat.toFixed(5)},${f.beacon.lon.toFixed(5)}`;
-      if (forceCamera || lastTraveledKeyRef.current !== traveledKey) {
+      if (snapCamera || lastTraveledKeyRef.current !== traveledKey) {
         lastTraveledKeyRef.current = traveledKey;
         const traveledSrc = map.getSource('replay-traveled') as maplibregl.GeoJSONSource | undefined;
         if (traveledSrc) {
@@ -635,12 +831,12 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
         }
       }
 
-      // Directional FOV orientation cone (skip redundant updates when hidden or unchanged)
+      // Directional FOV orientation cone
       const coneKey =
         f.fovCone.visible && f.fovCone.opacity > 0.01
           ? `1:${f.fovCone.lat.toFixed(5)},${f.fovCone.lon.toFixed(5)},${f.fovCone.yawDeg.toFixed(1)},${f.fovCone.opacity.toFixed(2)},${f.fovCone.pulse.toFixed(2)}`
           : '0';
-      if (forceCamera || lastConeKeyRef.current !== coneKey) {
+      if (snapCamera || lastConeKeyRef.current !== coneKey) {
         lastConeKeyRef.current = coneKey;
         const coneSrc = map.getSource('replay-fov-cone') as maplibregl.GeoJSONSource | undefined;
         const raySrc = map.getSource('replay-fov-ray') as maplibregl.GeoJSONSource | undefined;
@@ -668,13 +864,13 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
         }
       }
     },
-    [mapReady, plan.samples]
+    [mapReady, plan.samples, terrainExaggeration]
   );
 
   // Sync static frame whenever mapReady flips true so paused/scrubbed views paint immediately
   useEffect(() => {
     if (!mapReady) return;
-    syncMapToFrame(evaluateReplayFrame(plan, replayTimeRef.current), true);
+    syncMapToFrame(evaluateReplayFrame(plan, replayTimeRef.current), 0.016, true);
   }, [mapReady, plan, syncMapToFrame]);
 
   // Manage real <video> element playback synchronization
@@ -690,7 +886,6 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
     vid.playbackRate = speedRef.current;
 
     if (frame.phase === 'media' && isPlaying) {
-      // Ensure starting frame is aligned when entering a new video segment
       if (Math.abs(vid.currentTime - frame.media.stopElapsedSec) > 0.45 && !vid.ended) {
         try {
           vid.currentTime = Math.max(0, frame.media.stopElapsedSec);
@@ -700,7 +895,6 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
       }
       if (vid.paused && !vid.ended) {
         vid.play().catch(() => {
-          // Fallback to muted playback if browser autoplay policy blocks unmuted playback
           vid.muted = true;
           setIsMuted(true);
           vid.play().catch(() => {});
@@ -720,7 +914,7 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
     let lastTs = performance.now();
 
     const tick = (now: number) => {
-      const dt = Math.min(0.1, Math.max(0, (now - lastTs) / 1000));
+      const dt = Math.min(0.08, Math.max(0.001, (now - lastTs) / 1000));
       lastTs = now;
 
       if (!isPlayingRef.current) return;
@@ -736,15 +930,33 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
         curSeg &&
         vid;
 
+      // Zero-snap photo gate: if about to begin fading in a photo that is still decoding,
+      // hold cleanly on the aligned 3D viewpoint for a fraction of a second until decoded!
+      const nextTimeCandidate = replayTimeRef.current + dt * speedRef.current;
+      const nextEvalPreview = evaluateReplayFrame(plan, nextTimeCandidate);
+      const upcomingPhoto =
+        nextEvalPreview.phase === 'media' &&
+        nextEvalPreview.media.activeStop?.viewpoint.source === 'photo'
+          ? nextEvalPreview.media.activeStop
+          : null;
+      const photoStillDecoding =
+        upcomingPhoto !== null && !decodedPhotoRef.current[upcomingPhoto.viewpoint.id];
+
+      if (photoStillDecoding) {
+        // Hold right at the aligned 3D viewpoint until the single-texture photo is 100% decoded
+        const holdFrame = evaluateReplayFrame(plan, replayTimeRef.current);
+        syncMapToFrame(holdFrame, dt, false);
+        rafId = window.requestAnimationFrame(tick);
+        return;
+      }
+
       if (isRealVideoMedia && vid && curSeg) {
         if (vid.ended) {
-          // Video finished cleanly -> jump seamlessly into zoom-out from endYawDeg!
           replayTimeRef.current = curSeg.endSec + 0.001;
         } else if (!vid.paused && vid.readyState >= 2) {
           const targetT = curSeg.startSec + vid.currentTime;
           replayTimeRef.current = Math.min(curSeg.endSec - 0.01, Math.max(replayTimeRef.current, targetT));
         } else {
-          // Gentle fallback advance if codec is still buffering
           replayTimeRef.current += dt * speedRef.current * 0.25;
         }
       } else {
@@ -755,14 +967,14 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
         replayTimeRef.current = plan.totalDurationSec;
         isPlayingRef.current = false;
         const endFrame = evaluateReplayFrame(plan, replayTimeRef.current);
-        syncMapToFrame(endFrame, true);
+        syncMapToFrame(endFrame, dt, true);
         setFrame(endFrame);
         setIsPlaying(false);
         return;
       }
 
       const nextFrame = evaluateReplayFrame(plan, replayTimeRef.current);
-      syncMapToFrame(nextFrame);
+      syncMapToFrame(nextFrame, dt, false);
       setFrame(nextFrame);
 
       rafId = window.requestAnimationFrame(tick);
@@ -777,7 +989,7 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
       const clamped = Math.max(0, Math.min(plan.totalDurationSec, targetTimeSec));
       replayTimeRef.current = clamped;
       const next = evaluateReplayFrame(plan, clamped);
-      syncMapToFrame(next, true);
+      syncMapToFrame(next, 0.016, true);
       setFrame(next);
 
       if (videoRef.current && next.media.activeStop?.viewpoint.source === 'video') {
@@ -810,7 +1022,6 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
 
   const handleJumpPrevStop = useCallback(() => {
     const cur = replayTimeRef.current;
-    // Jump to zoom-in before the previous stop cluster
     const zoomIns = plan.segments.filter((s) => s.kind === 'zoom-in');
     let target = 0;
     for (let i = zoomIns.length - 1; i >= 0; i--) {
@@ -856,11 +1067,13 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
   ) => {
     const vp = stop.viewpoint;
     if (vp.source === 'photo' && vp.imageUrl) {
+      const predecodedSrc = decodedPhotoMap[vp.id] ?? vp.imageUrl;
       return (
         <img
           key={vp.id}
-          src={vp.imageUrl}
+          src={predecodedSrc}
           alt={vp.name}
+          decoding="sync"
           className="replay-media-el"
           style={{
             opacity,
@@ -921,7 +1134,7 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
           style={{ opacity: frame.media.opacity }}
         >
           {frame.media.prevStop &&
-            renderStopMediaNode(frame.media.prevStop, false, 1.035, 1)}
+            renderStopMediaNode(frame.media.prevStop, false, 1.032, 1)}
           {renderStopMediaNode(
             frame.media.activeStop,
             true,
@@ -1033,7 +1246,7 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
         </div>
       )}
 
-      {/* Auto-hiding slim bottom cinema control bar (kept mounted with instant hidden-finale so scrubbing to max never breaks pointer release) */}
+      {/* Auto-hiding slim bottom cinema control bar */}
       <div
         className={`replay-controls-bar ${
           frame.phase === 'finale' || frame.finaleOpacity > 0.02

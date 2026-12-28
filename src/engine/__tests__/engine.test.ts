@@ -591,9 +591,13 @@ describe('DEM horizon synthesis, line-of-sight, skyline matcher & trail router',
     expect(plan.clusters[0].entryStop.startYawDeg).toBeCloseTo(40, 1);
     expect(plan.clusters[0].exitStop.endYawDeg).toBeCloseTo(170, 1);
 
-    // During zoom-in on cluster 0, camera aligns to stop1 startYawDeg (40 deg) and lights up FOV cone
+    // During zoom-in on cluster 0, virtual camera dives right down to stop1's exact GPS location & rotation
     const zoomIn0 = plan.segments.find((s) => s.id === 'zoom-in-0')!;
-    const fZoomInEnd = evaluateReplayFrame(plan, zoomIn0.endSec - 0.01);
+    const fZoomInEnd = evaluateReplayFrame(plan, zoomIn0.endSec - 0.005);
+    expect(fZoomInEnd.camera.eyeLat).toBeCloseTo(stop1.location.lat, 4);
+    expect(fZoomInEnd.camera.eyeLon).toBeCloseTo(stop1.location.lon, 4);
+    expect(fZoomInEnd.camera.firstPersonWeight).toBeGreaterThan(0.95);
+    expect(fZoomInEnd.camera.pitch).toBeCloseTo(90 + stop1.calibration.basePitchDeg, 0);
     expect(fZoomInEnd.camera.bearing).toBeCloseTo(40, 0);
     expect(fZoomInEnd.fovCone.visible).toBe(true);
     expect(fZoomInEnd.hud.opacity).toBeLessThan(0.1);
@@ -605,16 +609,21 @@ describe('DEM horizon synthesis, line-of-sight, skyline matcher & trail router',
     expect(fCrossfade.media.prevStop?.viewpoint.id).toBe('rp-1');
     expect(fCrossfade.media.activeStop?.viewpoint.id).toBe('rp-2');
 
-    // Near end of video rp-2 & start of zoom-out-0, 3D map camera is aligned to video endYawDeg (170 deg)!
+    // Start of zoom-out-0 sits at video rp-2's exact GPS location & end orientation (170 deg)
     const zoomOut0 = plan.segments.find((s) => s.id === 'zoom-out-0')!;
     const fZoomOutStart = evaluateReplayFrame(plan, zoomOut0.startSec + 0.05);
+    expect(fZoomOutStart.camera.eyeLat).toBeCloseTo(stop2.location.lat, 4);
+    expect(fZoomOutStart.camera.eyeLon).toBeCloseTo(stop2.location.lon, 4);
     expect(fZoomOutStart.camera.bearing).toBeCloseTo(170, 0);
+    expect(fZoomOutStart.camera.firstPersonWeight).toBeGreaterThan(0.95);
     expect(fZoomOutStart.fovCone.isExitCone).toBe(true);
     expect(fZoomOutStart.fovCone.yawDeg).toBeCloseTo(170, 1);
 
-    // Mid-travel between cluster 0 and cluster 1 has full HUD with interpolated distance & clock time
+    // Mid-travel between cluster 0 and cluster 1 has full HUD, aerial gimbal camera (firstPersonWeight = 0)
     const travel1 = plan.segments.find((s) => s.id === 'travel-1')!;
     const fTravelMid = evaluateReplayFrame(plan, (travel1.startSec + travel1.endSec) / 2);
+    expect(fTravelMid.camera.firstPersonWeight).toBe(0);
+    expect(fTravelMid.camera.eyeAltM).toBeGreaterThan(fTravelMid.camera.groundAltM + 100);
     expect(fTravelMid.hud.opacity).toBe(1);
     expect(fTravelMid.hud.distM).toBeGreaterThan(500);
     expect(fTravelMid.hud.elapsedSec).toBeGreaterThan(600);
