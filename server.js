@@ -312,12 +312,148 @@ async function handleLocalMediaFile(req, res, reqUrl) {
   createReadStream(realTarget).pipe(res);
 }
 
+/**
+ * Extracts the small (~10-25KB) embedded EXIF IFD1 JPEG thumbnail from the first
+ * 128KB of a JPEG file so 40+ Pixel photos render instantaneously in the grid.
+ */
+function extractEmbeddedJpegThumbnail(buf) {
+  if (buf.length < 16 || buf.readUInt16BE(0) !== 0xffd8) return null;
+
+  let offset = 2;
+  let tiffStart = -1;
+  while (offset + 4 <= buf.length) {
+    if (buf[offset] !== 0xff) break;
+    const marker = buf[offset + 1];
+    if (marker === 0xda || marker === 0xd9) break;
+    const segLen = buf.readUInt16BE(offset + 2);
+    if (segLen < 2 || offset + 2 + segLen > buf.length) break;
+    if (
+      marker === 0xe1 &&
+      segLen >= 10 &&
+      buf.toString('ascii', offset + 4, offset + 10) === 'Exif\0\0'
+    ) {
+      tiffStart = offset + 10;
+      break;
+    }
+    offset += 2 + segLen;
+  }
+
+  if (tiffStart < 0 || tiffStart + 8 > buf.length) return null;
+  const bo = buf.readUInt16BE(tiffStart);
+  const le = bo === 0x4949;
+  if (!le && bo !== 0x4d4d) return null;
+
+  const u16 = (off) => (le ? buf.readUInt16LE(off) : buf.readUInt16BE(off));
+  const u32 = (off) => (le ? buf.readUInt32LE(off) : buf.readUInt32BE(off));
+
+  const ifd0Rel = u32(tiffStart + 4);
+  const ifd0 = tiffStart + ifd0Rel;
+  if (ifd0 + 2 > buf.length) return null;
+  const n0 = u16(ifd0);
+  const nextIfdPtr = ifd0 + 2 + n0 * 12;
+  if (nextIfdPtr + 4 > buf.length) return null;
+
+  const ifd1Rel = u32(nextIfdPtr);
+  if (!ifd1Rel) return null;
+  const ifd1 = tiffStart + ifd1Rel;
+  if (ifd1 + 2 > buf.length) return null;
+  const n1 = u16(ifd1);
+
+  let thumbOff = 0;
+  let thumbLen = 0;
+  for (let i = 0; i < n1; i++) {
+    const ent = ifd1 + 2 + i * 12;
+    if (ent + 12 > buf.length) break;
+    const tag = u16(ent);
+    if (tag === 0x0201) thumbOff = u32(ent + 8);
+    else if (tag === 0x0202) thumbLen = u32(ent + 8);
+  }
+
+  if (!thumbOff || !thumbLen || thumbLen < 256) return null;
+  const absStart = tiffStart + thumbOff;
+  const absEnd = absStart + thumbLen;
+  if (absStart < 0 || absEnd > buf.length) return null;
+  if (buf[absStart] !== 0xff || buf[absStart + 1] !== 0xd8) return null;
+
+  return buf.subarray(absStart, absEnd);
+}
+
+async function handleLocalMediaThumb(req, res, reqUrl) {
+  const mediaDir = await resolveLocalMediaDir();
+  if (!mediaDir) {
+    res.writeHead(404);
+    res.end();
+    return;
+  }
+
+  const relParam = reqUrl.searchParams.get('name');
+  if (!relParam || relParam.includes('\0')) {
+    res.writeHead(400);
+    res.end();
+    return;
+  }
+
+  const candidate = path.resolve(mediaDir, relParam);
+  const prefix = mediaDir.endsWith(path.sep) ? mediaDir : `${mediaDir}${path.sep}`;
+  if (!candidate.startsWith(prefix) || !isMediaFile(candidate)) {
+    res.writeHead(403);
+    res.end();
+    return;
+  }
+
+  let realTarget;
+  try {
+    realTarget = await fs.realpath(candidate);
+    if (!realTarget.startsWith(prefix)) {
+      res.writeHead(403);
+      res.end();
+      return;
+    }
+  } catch {
+    res.writeHead(404);
+    res.end();
+    return;
+  }
+
+  const ext = path.extname(realTarget).toLowerCase();
+  if (ext === '.jpg' || ext === '.jpeg') {
+    let fh;
+    try {
+      fh = await fs.open(realTarget, 'r');
+      const head = Buffer.alloc(131072);
+      const { bytesRead } = await fh.read(head, 0, head.length, 0);
+      const thumb = extractEmbeddedJpegThumbnail(head.subarray(0, bytesRead));
+      if (thumb) {
+        res.writeHead(200, {
+          'Content-Type': 'image/jpeg',
+          'Content-Length': thumb.byteLength,
+          'Cache-Control': 'private, max-age=86400',
+        });
+        res.end(thumb);
+        return;
+      }
+    } catch {
+      // fall through to streaming full image
+    } finally {
+      if (fh) await fh.close().catch(() => {});
+    }
+  }
+
+  // Fallback for PNG/WebP or JPEGs without embedded EXIF thumbnail
+  await handleLocalMediaFile(req, res, reqUrl);
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     const reqUrl = new URL(req.url || '/', `http://localhost:${PORT}`);
 
     if (!IS_CLOUD_RUN && reqUrl.pathname === '/api/local-media') {
       await handleLocalMediaIndex(res);
+      return;
+    }
+
+    if (!IS_CLOUD_RUN && reqUrl.pathname === '/api/local-media/thumb') {
+      await handleLocalMediaThumb(req, res, reqUrl);
       return;
     }
 

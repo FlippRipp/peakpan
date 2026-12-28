@@ -3,8 +3,15 @@ import { Compass, FolderOpen, Map as MapIcon, Mountain, Route, Upload } from 'lu
 import type { LocalMediaIndex, LocalMediaItem } from '../engine/localMedia';
 import { LocalCameraPicker } from './LocalCameraPicker';
 
+export interface ImportProgress {
+  fraction: number; // 0..1
+  label: string;
+  detail: string;
+}
+
 interface OnboardingViewProps {
   importing: boolean;
+  importProgress: ImportProgress | null;
   statusMessage: string | null;
   localMedia: LocalMediaIndex | null;
   loadingLocalMedia: boolean;
@@ -17,6 +24,7 @@ interface OnboardingViewProps {
 
 export const OnboardingView: React.FC<OnboardingViewProps> = ({
   importing,
+  importProgress,
   statusMessage,
   localMedia,
   loadingLocalMedia,
@@ -67,6 +75,28 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
           stop and summit inside your shots.
         </p>
 
+        {importProgress && (
+          <div className="import-progress-overlay" role="status" aria-live="polite">
+            <div className="import-progress-card modal">
+              <div className="import-progress-top">
+                <strong className="import-progress-label">{importProgress.label}</strong>
+                <span className="import-progress-pct">
+                  {Math.round(Math.max(0, Math.min(1, importProgress.fraction)) * 100)}%
+                </span>
+              </div>
+              <div className="import-progress-track">
+                <div
+                  className="import-progress-fill"
+                  style={{
+                    width: `${Math.round(Math.max(0.02, Math.min(1, importProgress.fraction)) * 100)}%`,
+                  }}
+                />
+              </div>
+              <div className="import-progress-detail">{importProgress.detail}</div>
+            </div>
+          </div>
+        )}
+
         {/* Direct Phone Camera loader when running locally in Termux (bypasses Android Photo Picker GPS stripping!) */}
         <LocalCameraPicker
           localMedia={localMedia}
@@ -104,7 +134,7 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
             <Upload size={26} />
           </div>
           <div className="onboarding-drop-title">
-            {importing ? 'Reading GPS & EXIF metadata…' : 'Upload Hike Photos & Pixel Videos'}
+            {importing ? 'Processing photos & videos…' : 'Upload Hike Photos & Pixel Videos'}
           </div>
           <div className="onboarding-drop-sub">
             Tap to pick multiple <code>.jpg</code> / <code>.webp</code> photos &amp;{' '}

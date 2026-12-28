@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Camera,
   Check,
@@ -9,7 +9,13 @@ import {
   Smartphone,
   Video,
 } from 'lucide-react';
-import type { LocalMediaDateGroup, LocalMediaIndex, LocalMediaItem } from '../engine/localMedia';
+import {
+  localMediaFileUrl,
+  localMediaThumbUrl,
+  type LocalMediaDateGroup,
+  type LocalMediaIndex,
+  type LocalMediaItem,
+} from '../engine/localMedia';
 
 interface LocalCameraPickerProps {
   localMedia: LocalMediaIndex | null;
@@ -20,10 +26,56 @@ interface LocalCameraPickerProps {
   onImportLocalItems: (items: LocalMediaItem[]) => void;
 }
 
-function formatSize(bytes: number): string {
-  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+function formatShortTime(item: LocalMediaItem): string {
+  // Parse Pixel/Android filename timestamp e.g. PXL_20261227_121816664 -> 12:18
+  const m = item.displayName.match(/20\d{6}[_-](\d{2})(\d{2})/);
+  if (m) return `${m[1]}:${m[2]}`;
+  const d = new Date(item.mtimeMs);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
+
+/**
+ * Lazily renders a video poster frame only when the tile scrolls near the viewport
+ * so days with 20+ Pixel videos stay smooth on mobile.
+ */
+const LazyVideoThumb: React.FC<{ src: string }> = ({ src }) => {
+  const hostRef = useRef<HTMLDivElement | null>(null);
+  const [visible, setVisible] = useState(false);
+
+  useEffect(() => {
+    const el = hostRef.current;
+    if (!el || visible) return;
+    const obs = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting)) {
+          setVisible(true);
+          obs.disconnect();
+        }
+      },
+      { rootMargin: '140px' }
+    );
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, [visible]);
+
+  return (
+    <div ref={hostRef} className="local-thumb-media-wrap">
+      {visible ? (
+        <video
+          className="local-thumb-media"
+          src={`${src}#t=0.4`}
+          preload="metadata"
+          muted
+          playsInline
+        />
+      ) : (
+        <div className="local-thumb-placeholder">
+          <Video size={20} />
+        </div>
+      )}
+    </div>
+  );
+};
 
 export const LocalCameraPicker: React.FC<LocalCameraPickerProps> = ({
   localMedia,
@@ -72,7 +124,7 @@ export const LocalCameraPicker: React.FC<LocalCameraPickerProps> = ({
             <div className="local-camera-title">Phone Camera · Raw GPS &amp; Compass</div>
             <div className="local-camera-sub">
               {localMedia.available
-                ? `Direct from ${localMedia.dir?.split('/').slice(-2).join('/') || 'DCIM/Camera'} (no Android GPS stripping)`
+                ? `Direct from ${localMedia.dir?.split('/').slice(-2).join('/') || 'DCIM/Camera'} · tap a date to preview & pick`
                 : 'Bypass Android photo picker GPS stripping in Termux'}
             </div>
           </div>
@@ -132,7 +184,7 @@ export const LocalCameraPicker: React.FC<LocalCameraPickerProps> = ({
                     disabled={importing}
                     onClick={() => onImportLocalItems(group.files)}
                   >
-                    {importing ? 'Loading…' : `Load (${group.count})`}
+                    {importing ? 'Processing…' : `Load (${group.count})`}
                   </button>
                 </div>
 
@@ -144,7 +196,7 @@ export const LocalCameraPicker: React.FC<LocalCameraPickerProps> = ({
                         className="local-filter-chip"
                         onClick={() => setSelectedNames(new Set(group.files.map((f) => f.name)))}
                       >
-                        All
+                        All ({group.count})
                       </button>
                       {group.photos > 0 && (
                         <button
@@ -181,26 +233,43 @@ export const LocalCameraPicker: React.FC<LocalCameraPickerProps> = ({
                       </button>
                     </div>
 
-                    <div className="local-file-scroll">
+                    <div className="local-thumb-grid">
                       {group.files.map((item) => {
                         const checked = selectedNames.has(item.name);
                         return (
                           <button
                             key={item.name}
                             type="button"
-                            className={`local-file-row ${checked ? 'checked' : ''}`}
+                            className={`local-thumb-tile ${checked ? 'checked' : ''}`}
                             onClick={() => toggleFile(item.name)}
+                            title={item.displayName}
                           >
-                            <span className={`local-check ${checked ? 'checked' : ''}`}>
-                              {checked && <Check size={11} />}
-                            </span>
                             {item.kind === 'video' ? (
-                              <Video size={13} className="local-kind-ic video" />
+                              <LazyVideoThumb src={localMediaFileUrl(item.name)} />
                             ) : (
-                              <Camera size={13} className="local-kind-ic photo" />
+                              <div className="local-thumb-media-wrap">
+                                <img
+                                  className="local-thumb-media"
+                                  src={localMediaThumbUrl(item.name)}
+                                  alt={item.displayName}
+                                  loading="lazy"
+                                  decoding="async"
+                                />
+                              </div>
                             )}
-                            <span className="local-file-name">{item.displayName}</span>
-                            <span className="local-file-size">{formatSize(item.size)}</span>
+
+                            <span className={`local-thumb-check ${checked ? 'checked' : ''}`}>
+                              {checked && <Check size={11} strokeWidth={3} />}
+                            </span>
+
+                            <span className="local-thumb-badge">
+                              {item.kind === 'video' ? (
+                                <Video size={10} className="local-kind-ic video" />
+                              ) : (
+                                <Camera size={10} className="local-kind-ic photo" />
+                              )}
+                              <span>{formatShortTime(item)}</span>
+                            </span>
                           </button>
                         );
                       })}
@@ -213,7 +282,7 @@ export const LocalCameraPicker: React.FC<LocalCameraPickerProps> = ({
                       onClick={() => onImportLocalItems(selectedInGroup)}
                     >
                       {importing
-                        ? 'Reading GPS & EXIF…'
+                        ? 'Processing media…'
                         : `Load ${selectedInGroup.length} Selected File${selectedInGroup.length === 1 ? '' : 's'}`}
                     </button>
                   </div>

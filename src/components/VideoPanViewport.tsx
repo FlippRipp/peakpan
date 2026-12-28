@@ -285,9 +285,29 @@ function drawDemWireframeOverlay(
   );
 }
 
+function declutterViewpointPins(pins: ProjectedPin[]): ProjectedPin[] {
+  const inFrame = pins
+    .filter((p) => p.inFrame && p.screenX >= 0.03 && p.screenX <= 0.97 && p.screenY >= 0.06 && p.screenY <= 0.94)
+    .sort((a, b) => {
+      if (a.visible !== b.visible) return a.visible ? -1 : 1;
+      return a.distanceM - b.distanceM;
+    });
+
+  const kept: ProjectedPin[] = [];
+  for (const pin of inFrame) {
+    // Keep nearby dots visually distinct without hiding the mountain behind a cluster
+    const minDist = pin.visible ? 0.035 : 0.05;
+    const tooClose = kept.some(
+      (k) => Math.hypot(k.screenX - pin.screenX, k.screenY - pin.screenY) < minDist
+    );
+    if (!tooClose) kept.push(pin);
+  }
+  return kept;
+}
+
 /**
  * Horizontal & vertical de-cluttering so nearby peak labels stay legible without
- * stacking on top of each other or hiding behind orange viewpoint pin cards.
+ * stacking on top of each other or colliding with compact stop icon dots.
  */
 function declutterPeakPins(
   pins: ProjectedPin[],
@@ -306,7 +326,7 @@ function declutterPeakPins(
       continue;
     }
     const overlapsVp = activeVps.some(
-      (v) => Math.abs(v.screenX - pin.screenX) < 0.25 && Math.abs(v.screenY - pin.screenY) < 0.17
+      (v) => Math.abs(v.screenX - pin.screenX) < 0.075 && Math.abs(v.screenY - pin.screenY) < 0.075
     );
     if (overlapsVp) continue;
 
@@ -626,9 +646,8 @@ export const VideoPanViewport = forwardRef<VideoPanViewportHandle, VideoPanViewp
       }
     };
 
-    const visiblePeaks = showPeakLabels
-      ? declutterPeakPins(peakPins, showViewpointPins ? viewpointPins : [])
-      : [];
+    const visibleVpPins = showViewpointPins ? declutterViewpointPins(viewpointPins) : [];
+    const visiblePeaks = showPeakLabels ? declutterPeakPins(peakPins, visibleVpPins) : [];
 
     const stageCursorClass =
       interactionMode === 'align'
@@ -716,48 +735,32 @@ export const VideoPanViewport = forwardRef<VideoPanViewportHandle, VideoPanViewp
               </div>
             ))}
 
-            {showViewpointPins &&
-              viewpointPins
-                .filter((p) => p.inFrame)
-                .map((pin) => (
-                  <button
-                    key={pin.id}
-                    type="button"
-                    className={`vp-pin ${pin.visible ? '' : 'occluded'}`}
-                    style={{
-                      left: `${pin.screenX * 100}%`,
-                      top: `${pin.screenY * 100}%`,
-                    }}
-                    onClick={() => pin.targetViewpointId && onJumpToViewpoint(pin.targetViewpointId)}
-                    title={`Jump to ${pin.label} (${formatDistance(pin.distanceM)}, ${formatElevationDelta(pin.elevationDeltaM)})`}
-                  >
-                    <div className="vp-pin-card">
-                      <span className="vp-pin-icon">
-                        {!pin.visible ? (
-                          <EyeOff size={14} />
-                        ) : pin.subtitle?.toLowerCase().includes('photo') ? (
-                          <Camera size={14} />
-                        ) : (
-                          <Video size={14} />
-                        )}
-                      </span>
-                      <span className="vp-pin-meta">
-                        <span className="vp-pin-name">
-                          {pin.stopNumber ? `#${pin.stopNumber} · ` : ''}
-                          {pin.label}
-                        </span>
-                        <span className="vp-pin-stats">
-                          <span>{formatDistance(pin.distanceM)}</span>
-                          <span>·</span>
-                          <span>{formatElevationDelta(pin.elevationDeltaM)}</span>
-                          {!pin.visible && <span>· behind ridge</span>}
-                        </span>
-                      </span>
-                    </div>
-                    <div className="vp-pin-stem" />
-                    <div className="vp-pin-dot" />
-                  </button>
-                ))}
+            {visibleVpPins.map((pin) => {
+              const isPhoto = pin.subtitle?.toLowerCase().includes('photo');
+              const labelText = `${pin.stopNumber ? `#${pin.stopNumber} ` : ''}${pin.label} (${formatDistance(pin.distanceM)}, ${formatElevationDelta(pin.elevationDeltaM)}${pin.visible ? '' : ', behind ridge'})`;
+              return (
+                <button
+                  key={pin.id}
+                  type="button"
+                  className={`vp-dot-pin ${pin.visible ? '' : 'occluded'} ${isPhoto ? 'is-photo' : 'is-video'}`}
+                  style={{
+                    left: `${pin.screenX * 100}%`,
+                    top: `${pin.screenY * 100}%`,
+                  }}
+                  onClick={() => pin.targetViewpointId && onJumpToViewpoint(pin.targetViewpointId)}
+                  title={labelText}
+                  aria-label={`Jump to ${labelText}`}
+                >
+                  {!pin.visible ? (
+                    <EyeOff size={10} />
+                  ) : isPhoto ? (
+                    <Camera size={11} />
+                  ) : (
+                    <Video size={11} />
+                  )}
+                </button>
+              );
+            })}
           </div>
         </div>
 

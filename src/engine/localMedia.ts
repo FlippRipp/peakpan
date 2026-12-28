@@ -30,6 +30,10 @@ export function localMediaFileUrl(relativeName: string): string {
   return `/api/local-media/file?name=${encodeURIComponent(relativeName)}`;
 }
 
+export function localMediaThumbUrl(relativeName: string): string {
+  return `/api/local-media/thumb?name=${encodeURIComponent(relativeName)}`;
+}
+
 /**
  * Queries the local Termux/Node server for phone camera photos & videos grouped by date.
  * Returns `{ available: false }` gracefully when running in Vite dev mode or Cloud Run.

@@ -84,7 +84,7 @@ import {
 import { ControlDrawer, type DrawerTab } from './components/ControlDrawer';
 import { HikeMap3D } from './components/HikeMap3D';
 import { ElevationProfile } from './components/ElevationProfile';
-import { OnboardingView } from './components/OnboardingView';
+import { OnboardingView, type ImportProgress } from './components/OnboardingView';
 
 const PLAYBACK_SPEEDS = [0.25, 0.5, 1, 1.5];
 const RELIEF_LEVELS = [1.0, 1.25, 1.5];
@@ -122,6 +122,32 @@ function probeImageDimensions(url: string): Promise<{ width: number; height: num
     const img = new Image();
     img.onload = () => resolve({ width: img.naturalWidth || 4000, height: img.naturalHeight || 3000 });
     img.onerror = () => resolve({ width: 4000, height: 3000 });
+    img.src = url;
+  });
+}
+
+function captureImageDataFromUrl(url: string, targetWidth = 360): Promise<ImageData | null> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      if (!img.naturalWidth || !img.naturalHeight) {
+        resolve(null);
+        return;
+      }
+      const w = Math.min(targetWidth, img.naturalWidth);
+      const h = Math.max(96, Math.round((w * img.naturalHeight) / img.naturalWidth));
+      const off = document.createElement('canvas');
+      off.width = w;
+      off.height = h;
+      const ctx = off.getContext('2d', { willReadFrequently: true });
+      if (!ctx) {
+        resolve(null);
+        return;
+      }
+      ctx.drawImage(img, 0, 0, w, h);
+      resolve(ctx.getImageData(0, 0, w, h));
+    };
+    img.onerror = () => resolve(null);
     img.src = url;
   });
 }
@@ -167,6 +193,7 @@ export default function App() {
   const [demStatus, setDemStatus] = useState<'terrarium' | 'synthetic-gc' | 'loading'>('synthetic-gc');
   const [trailGraph, setTrailGraph] = useState<TrailGraph>(() => createGranCanariaDemoTrailGraph());
   const [trackingProgress, setTrackingProgress] = useState<number | null>(null);
+  const [importProgress, setImportProgress] = useState<ImportProgress | null>(null);
   const [lastSkylineResult, setLastSkylineResult] = useState<SkylineMatchResult | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [gpsWarning, setGpsWarning] = useState<string | null>(null);
@@ -452,6 +479,167 @@ export default function App() {
     [viewpoints, activeViewpoint, workspaceView, stopNumberById]
   );
 
+  // Pre-process all newly imported videos (optical pan tracking + multi-frame skyline align)
+  // and geotagged photos (LiDAR skyline align) upfront with a live progress bar so switching
+  // between stops afterwards is 100% instant.
+  const preprocessViewpointsBatch = useCallback(
+    async (rawItems: Viewpoint[]): Promise<Viewpoint[]> => {
+      if (rawItems.length === 0) return rawItems;
+
+      const results = rawItems.map((vp) => ({
+        ...vp,
+        calibration: { ...vp.calibration },
+      }));
+
+      // Step 2 (20% -> 28%): Load dual-zoom Mapterhorn LiDAR DEM tiles for the hike region
+      const geotagged = results.filter((v) => v.gpsSource !== 'manual');
+      let sharedDem: ElevationField | null = null;
+      let sharedDemCenter: { lat: number; lon: number } | null = null;
+
+      if (geotagged.length > 0) {
+        setImportProgress({
+          fraction: 0.22,
+          label: 'Loading 3D LiDAR terrain…',
+          detail: `Downloading Mapterhorn elevation tiles for ${geotagged.length} geotagged stop${geotagged.length === 1 ? '' : 's'}`,
+        });
+        sharedDem = await loadElevationField(geotagged[0].location.lat, geotagged[0].location.lon, 11, 1);
+        sharedDemCenter = { lat: geotagged[0].location.lat, lon: geotagged[0].location.lon };
+        setDemField(sharedDem);
+        setDemStatus(sharedDem.source);
+      }
+
+      const getDemForStop = async (lat: number, lon: number): Promise<ElevationField> => {
+        if (
+          sharedDem &&
+          sharedDemCenter &&
+          Math.abs(sharedDemCenter.lat - lat) < 0.04 &&
+          Math.abs(sharedDemCenter.lon - lon) < 0.04
+        ) {
+          return sharedDem;
+        }
+        sharedDem = await loadElevationField(lat, lon, 11, 1);
+        sharedDemCenter = { lat, lon };
+        return sharedDem;
+      };
+
+      // Step 3 (28% -> 100%): Track all videos & align all geotagged stops upfront
+      const total = results.length;
+      const baseFrac = 0.28;
+      const spanFrac = 0.72;
+
+      for (let i = 0; i < total; i++) {
+        const vp = results[i];
+        const itemStart = baseFrac + (i / total) * spanFrac;
+        const itemSpan = spanFrac / total;
+        const vpAspect = vp.width > 0 && vp.height > 0 ? vp.width / vp.height : 16 / 9;
+
+        if (vp.source === 'video' && vp.videoUrl) {
+          autoTrackedIdsRef.current.add(vp.id);
+          setImportProgress({
+            fraction: itemStart,
+            label: `Processing ${i + 1} of ${total}`,
+            detail: `Tracking pan motion: ${vp.name} (0%)`,
+          });
+
+          try {
+            const trackRes = await trackVideoPanMotion(vp.videoUrl, vp.calibration.hfovDeg, {
+              onProgress: (p) => {
+                setImportProgress({
+                  fraction: itemStart + p * itemSpan * 0.85,
+                  label: `Processing ${i + 1} of ${total}`,
+                  detail: `Tracking pan motion: ${vp.name} (${Math.round(p * 100)}%)`,
+                });
+              },
+            });
+
+            videoSkylinesRef.current.set(vp.id, trackRes.sampledSkylines);
+            vp.calibration.keyframes = trackRes.keyframes;
+            vp.calibration.linearSweepDeg = trackRes.totalSweepDeg;
+            vp.calibration.panRateScale = 1;
+            vp.motionTracked = true;
+
+            if (vp.gpsSource !== 'manual' && trackRes.sampledSkylines.length > 0) {
+              setImportProgress({
+                fraction: itemStart + itemSpan * 0.9,
+                label: `Processing ${i + 1} of ${total}`,
+                detail: `Aligning pan skyline: ${vp.name}`,
+              });
+              await new Promise((r) => setTimeout(r, 0));
+              const dem = await getDemForStop(vp.location.lat, vp.location.lon);
+              if (dem.source === 'terrarium') {
+                const horizon = computeHorizonProfile(dem, vp.location, vp.cameraHeightM, {
+                  stepDeg: 0.25,
+                  maxDistanceM: 42000,
+                });
+                const match = matchMultiFrameVideoSkyline(
+                  trackRes.sampledSkylines,
+                  horizon,
+                  { hfovDeg: vp.calibration.hfovDeg, aspectRatio: vpAspect }
+                );
+                vp.calibration.startYawDeg = match.startYawDeg;
+                vp.calibration.basePitchDeg = match.basePitchDeg;
+                vp.calibration.panRateScale = match.panRateScale;
+                vp.calibration.calibratedBy = 'skyline';
+                autoAlignedIdsRef.current.add(vp.id);
+              }
+            }
+          } catch {
+            // Gracefully keep video playable even if codec cannot be decoded on this device
+          }
+        } else if (vp.source === 'photo' && vp.imageUrl && vp.gpsSource !== 'manual') {
+          setImportProgress({
+            fraction: itemStart + itemSpan * 0.35,
+            label: `Processing ${i + 1} of ${total}`,
+            detail: `Aligning photo skyline: ${vp.name}`,
+          });
+          await new Promise((r) => setTimeout(r, 0));
+
+          try {
+            const dem = await getDemForStop(vp.location.lat, vp.location.lon);
+            if (dem.source === 'terrarium') {
+              const imgData = await captureImageDataFromUrl(vp.imageUrl, 360);
+              if (imgData) {
+                const horizon = computeHorizonProfile(dem, vp.location, vp.cameraHeightM, {
+                  stepDeg: 0.25,
+                  maxDistanceM: 42000,
+                });
+                const { skylineNormY, weights } = extractSkylineWithWeights(imgData, 112);
+                const priorYawDeg =
+                  vp.calibration.calibratedBy === 'exif-compass'
+                    ? vp.calibration.startYawDeg
+                    : undefined;
+                const match = matchSkylineToHorizon(
+                  skylineNormY,
+                  horizon,
+                  { hfovDeg: vp.calibration.hfovDeg, aspectRatio: vpAspect },
+                  0,
+                  0,
+                  { weights, priorYawDeg }
+                );
+                vp.calibration.startYawDeg = match.startYawDeg;
+                vp.calibration.basePitchDeg = match.basePitchDeg;
+                vp.calibration.calibratedBy = 'skyline';
+                autoAlignedIdsRef.current.add(vp.id);
+              }
+            }
+          } catch {
+            // Keep EXIF compass heading if skyline alignment fails
+          }
+        }
+
+        setImportProgress({
+          fraction: itemStart + itemSpan,
+          label: `Processing ${i + 1} of ${total}`,
+          detail: `Ready: ${vp.name}`,
+        });
+      }
+
+      setSkylineSamplesVersion((v) => v + 1);
+      return results;
+    },
+    []
+  );
+
   // Import BOTH Google Pixel MP4/MOV videos AND geotagged JPEG/WebP photos!
   const handleImportFiles = useCallback(
     async (files: FileList | File[]) => {
@@ -467,13 +655,24 @@ export default function App() {
       }
 
       setImporting(true);
+      setImportProgress({
+        fraction: 0.04,
+        label: `Reading ${list.length} file${list.length === 1 ? '' : 's'}…`,
+        detail: 'Extracting EXIF GPS, compass & video metadata',
+      });
       setStatusMessage(`Reading GPS & EXIF metadata from ${list.length} file${list.length > 1 ? 's' : ''}…`);
 
       try {
         const added: Viewpoint[] = [];
         const fallbackLoc = activeViewpoint?.location ?? { lat: 27.9685, lon: -15.6114, alt: 1813 };
 
-        for (const file of list) {
+        for (let idx = 0; idx < list.length; idx++) {
+          const file = list[idx];
+          setImportProgress({
+            fraction: 0.04 + ((idx + 1) / list.length) * 0.16,
+            label: `Reading metadata (${idx + 1}/${list.length})`,
+            detail: file.name,
+          });
           const isVideo = file.type.startsWith('video/') || /\.(mp4|mov|m4v|webm)$/i.test(file.name);
           const objectUrl = URL.createObjectURL(file);
           const baseName = file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ');
@@ -515,7 +714,6 @@ export default function App() {
                 rollDeg: 0,
                 hfovDeg: videoHfov,
                 panRateScale: 1,
-                // Start at 0° sweep instead of a fake panorama spin; optical tracking measures real motion automatically
                 linearSweepDeg: 0,
                 keyframes: [],
                 calibratedBy: 'default',
@@ -535,7 +733,6 @@ export default function App() {
               loc.alt = Math.round(field.sampleElevation(loc.lat, loc.lon));
             }
 
-            // Compute true horizontal FOV accounting for portrait vs landscape AND Pixel digital zoom
             const photoHfov = computeHorizontalFovDeg(
               exif.focalLength35mm ?? 24,
               dims.width,
@@ -574,26 +771,31 @@ export default function App() {
           }
         }
 
-        const userGeotagged = added.filter((v) => v.gpsSource === 'mp4-metadata' || v.gpsSource === 'exif-metadata');
+        // Process all videos & photos upfront so clicking any stop later is instant!
+        const processed = await preprocessViewpointsBatch(added);
+        const userGeotagged = processed.filter(
+          (v) => v.gpsSource === 'mp4-metadata' || v.gpsSource === 'exif-metadata'
+        );
+
         setViewpoints((prev) => {
           const onlyDemos = prev.length > 0 && prev.every((v) => v.source === 'demo');
           if (prev.length === 0 || (onlyDemos && userGeotagged.length >= 1)) {
-            return added;
+            return processed;
           }
-          return [...added, ...prev];
+          return [...processed, ...prev];
         });
 
-        setActiveId(added[0].id);
+        setActiveId(processed[0].id);
         setCurrentTime(0);
         setIsPlaying(false);
         setShowDemOverlay(true);
         setWorkspaceView(window.innerWidth >= 980 ? 'split' : 'route');
         setDrawerOpen(false);
 
-        const missingGpsCount = added.length - userGeotagged.length;
+        const missingGpsCount = processed.length - userGeotagged.length;
         if (missingGpsCount > 0) {
           setGpsWarning(
-            `${missingGpsCount} of ${added.length} file${added.length > 1 ? 's' : ''} arrived without GPS (Android's gallery picker strips location & compass). Use Phone Camera (Termux) or "Browse raw files" to keep GPS intact.`
+            `${missingGpsCount} of ${processed.length} file${processed.length > 1 ? 's' : ''} arrived without GPS (Android's gallery picker strips location & compass). Use Phone Camera (Termux) or "Browse raw files" to keep GPS intact.`
           );
         } else {
           setGpsWarning(null);
@@ -601,14 +803,15 @@ export default function App() {
 
         setStatusMessage(
           userGeotagged.length > 0
-            ? `Imported ${added.length} stop${added.length > 1 ? 's' : ''} (${userGeotagged.length} geotagged). Route plotted on 3D map.`
-            : `Imported ${added.length} file${added.length > 1 ? 's' : ''} without embedded GPS. Tap Align → Peaks to set coordinates.`
+            ? `Ready: ${processed.length} stop${processed.length > 1 ? 's' : ''} (${userGeotagged.length} geotagged, pre-tracked & aligned).`
+            : `Imported ${processed.length} file${processed.length > 1 ? 's' : ''} without embedded GPS. Tap Align → Peaks to set coordinates.`
         );
       } finally {
         setImporting(false);
+        setImportProgress(null);
       }
     },
-    [activeViewpoint?.location]
+    [activeViewpoint?.location, preprocessViewpointsBatch]
   );
 
   // Load raw untouched photos & Pixel videos straight from local Termux DCIM/Camera via HTTP Range
@@ -617,6 +820,11 @@ export default function App() {
       if (items.length === 0) return;
 
       setImporting(true);
+      setImportProgress({
+        fraction: 0.04,
+        label: `Reading ${items.length} camera file${items.length === 1 ? '' : 's'}…`,
+        detail: 'Extracting raw GPS, compass & video headers from DCIM',
+      });
       setStatusMessage(`Reading raw GPS & EXIF from ${items.length} phone camera file${items.length > 1 ? 's' : ''}…`);
 
       try {
@@ -638,7 +846,13 @@ export default function App() {
           return Math.round(elevFieldCache.sampleElevation(lat, lon));
         };
 
-        for (const item of items) {
+        for (let idx = 0; idx < items.length; idx++) {
+          const item = items[idx];
+          setImportProgress({
+            fraction: 0.04 + ((idx + 1) / items.length) * 0.16,
+            label: `Reading raw GPS (${idx + 1}/${items.length})`,
+            detail: item.displayName,
+          });
           const url = localMediaFileUrl(item.name);
           const baseName = item.displayName.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ');
 
@@ -736,26 +950,31 @@ export default function App() {
           }
         }
 
-        const userGeotagged = added.filter((v) => v.gpsSource === 'mp4-metadata' || v.gpsSource === 'exif-metadata');
+        // Process all videos & photos upfront with progress bar so playback/switching is instant!
+        const processed = await preprocessViewpointsBatch(added);
+        const userGeotagged = processed.filter(
+          (v) => v.gpsSource === 'mp4-metadata' || v.gpsSource === 'exif-metadata'
+        );
+
         setViewpoints((prev) => {
           const onlyDemos = prev.length > 0 && prev.every((v) => v.source === 'demo');
           if (prev.length === 0 || (onlyDemos && userGeotagged.length >= 1)) {
-            return added;
+            return processed;
           }
-          return [...added, ...prev];
+          return [...processed, ...prev];
         });
 
-        setActiveId(added[0].id);
+        setActiveId(processed[0].id);
         setCurrentTime(0);
         setIsPlaying(false);
         setShowDemOverlay(true);
         setWorkspaceView(window.innerWidth >= 980 ? 'split' : 'route');
         setDrawerOpen(false);
 
-        const missingGpsCount = added.length - userGeotagged.length;
+        const missingGpsCount = processed.length - userGeotagged.length;
         if (missingGpsCount > 0) {
           setGpsWarning(
-            `${missingGpsCount} of ${added.length} camera file${added.length > 1 ? 's' : ''} had no GPS saved on disk (check "Save location" in Pixel Camera settings).`
+            `${missingGpsCount} of ${processed.length} camera file${processed.length > 1 ? 's' : ''} had no GPS saved on disk (check "Save location" in Pixel Camera settings).`
           );
         } else {
           setGpsWarning(null);
@@ -763,14 +982,15 @@ export default function App() {
 
         setStatusMessage(
           userGeotagged.length > 0
-            ? `Loaded ${added.length} raw camera stop${added.length > 1 ? 's' : ''} (${userGeotagged.length} geotagged). Route plotted on 3D map.`
-            : `Loaded ${added.length} file${added.length > 1 ? 's' : ''} with no embedded GPS on disk.`
+            ? `Ready: ${processed.length} camera stop${processed.length > 1 ? 's' : ''} (${userGeotagged.length} geotagged, pre-tracked & aligned).`
+            : `Loaded ${processed.length} file${processed.length > 1 ? 's' : ''} with no embedded GPS on disk.`
         );
       } finally {
         setImporting(false);
+        setImportProgress(null);
       }
     },
-    [activeViewpoint?.location]
+    [activeViewpoint?.location, preprocessViewpointsBatch]
   );
 
   const handleRunMotionTrack = useCallback(async () => {
@@ -1190,6 +1410,7 @@ export default function App() {
     return (
       <OnboardingView
         importing={importing}
+        importProgress={importProgress}
         statusMessage={statusMessage}
         localMedia={localMedia}
         loadingLocalMedia={loadingLocalMedia}
@@ -1209,6 +1430,27 @@ export default function App() {
 
   return (
     <div className={`app-shell ${drawerOpen ? 'drawer-open' : ''}`}>
+      {importProgress && (
+        <div className="import-progress-overlay" role="status" aria-live="polite">
+          <div className="import-progress-card modal">
+            <div className="import-progress-top">
+              <strong className="import-progress-label">{importProgress.label}</strong>
+              <span className="import-progress-pct">
+                {Math.round(Math.max(0, Math.min(1, importProgress.fraction)) * 100)}%
+              </span>
+            </div>
+            <div className="import-progress-track">
+              <div
+                className="import-progress-fill"
+                style={{
+                  width: `${Math.round(Math.max(0.02, Math.min(1, importProgress.fraction)) * 100)}%`,
+                }}
+              />
+            </div>
+            <div className="import-progress-detail">{importProgress.detail}</div>
+          </div>
+        </div>
+      )}
       {/* Row 1: Solid non-overlapping App Header */}
       <header className="app-header">
         <div className="header-left">
