@@ -27,6 +27,7 @@ import {
   createGranCanariaDemoTrailGraph,
   reconstructHikeRoute,
 } from '../trailRouter';
+import { buildReplayTimeline, evaluateReplayFrame } from '../replayTimeline';
 import { GRAN_CANARIA_DEMO_VIEWPOINTS } from '../../demo/granCanariaDemo';
 import type { VideoCalibration, Viewpoint } from '../../types';
 
@@ -535,5 +536,94 @@ describe('DEM horizon synthesis, line-of-sight, skyline matcher & trail router',
     const route = reconstructHikeRoute(shuffled, graph, dem, { snapToTrails: true });
     expect(route.orderedViewpointIds).toEqual([base[0].id, base[1].id, base[2].id, base[3].id]);
     expect(route.legs).toHaveLength(3);
+  });
+
+  it('builds cinematic replay timeline with <15m clustering, pure full-bleed HUD fadeout, and video end-orientation zoom-out', () => {
+    const dem = createGranCanariaSyntheticDem();
+    const graph = createGranCanariaDemoTrailGraph();
+    const base = GRAN_CANARIA_DEMO_VIEWPOINTS;
+
+    // Stop 1 (photo at 40 deg) and Stop 2 (video 6m away panning 60 deg -> 170 deg) form one <15m cluster;
+    // Stop 3 is far along the trail so it triggers travel -> zoom-in -> media -> zoom-out -> finale.
+    const stop1: Viewpoint = {
+      ...base[0],
+      id: 'rp-1',
+      source: 'photo',
+      durationSec: 1,
+      recordedAt: '2026-12-27T11:00:00Z',
+      calibration: { ...base[0].calibration, startYawDeg: 40, linearSweepDeg: 0, keyframes: [] },
+    };
+    const stop2: Viewpoint = {
+      ...base[0],
+      id: 'rp-2',
+      source: 'video',
+      durationSec: 6,
+      location: {
+        lat: base[0].location.lat + 0.00005, // ~5.5 m north -> inside 15m cluster
+        lon: base[0].location.lon,
+        alt: base[0].location.alt,
+      },
+      recordedAt: '2026-12-27T11:01:00Z',
+      calibration: {
+        ...base[0].calibration,
+        startYawDeg: 60,
+        linearSweepDeg: 110, // ends at 170 deg!
+        panRateScale: 1,
+        keyframes: [],
+      },
+    };
+    const stop3: Viewpoint = {
+      ...base[1],
+      id: 'rp-3',
+      source: 'photo',
+      durationSec: 1,
+      recordedAt: '2026-12-27T11:45:00Z',
+      calibration: { ...base[1].calibration, startYawDeg: 250, linearSweepDeg: 0, keyframes: [] },
+    };
+
+    const stops = [stop1, stop2, stop3];
+    const route = reconstructHikeRoute(stops, graph, dem, { snapToTrails: true });
+    const plan = buildReplayTimeline(stops, route);
+
+    // Stop 1 & Stop 2 (<15m apart) merge into cluster 0; Stop 3 is cluster 1
+    expect(plan.clusters).toHaveLength(2);
+    expect(plan.clusters[0].stops.map((s) => s.viewpoint.id)).toEqual(['rp-1', 'rp-2']);
+    expect(plan.clusters[0].entryStop.startYawDeg).toBeCloseTo(40, 1);
+    expect(plan.clusters[0].exitStop.endYawDeg).toBeCloseTo(170, 1);
+
+    // During zoom-in on cluster 0, camera aligns to stop1 startYawDeg (40 deg) and lights up FOV cone
+    const zoomIn0 = plan.segments.find((s) => s.id === 'zoom-in-0')!;
+    const fZoomInEnd = evaluateReplayFrame(plan, zoomIn0.endSec - 0.01);
+    expect(fZoomInEnd.camera.bearing).toBeCloseTo(40, 0);
+    expect(fZoomInEnd.fovCone.visible).toBe(true);
+    expect(fZoomInEnd.hud.opacity).toBeLessThan(0.1);
+
+    // During cluster 0 second shot (video rp-2), HUD is completely faded out & crossfade occurs directly
+    const media01 = plan.segments.find((s) => s.id === 'media-0-1')!;
+    const fCrossfade = evaluateReplayFrame(plan, media01.startSec + 0.15);
+    expect(fCrossfade.hud.opacity).toBe(0);
+    expect(fCrossfade.media.prevStop?.viewpoint.id).toBe('rp-1');
+    expect(fCrossfade.media.activeStop?.viewpoint.id).toBe('rp-2');
+
+    // Near end of video rp-2 & start of zoom-out-0, 3D map camera is aligned to video endYawDeg (170 deg)!
+    const zoomOut0 = plan.segments.find((s) => s.id === 'zoom-out-0')!;
+    const fZoomOutStart = evaluateReplayFrame(plan, zoomOut0.startSec + 0.05);
+    expect(fZoomOutStart.camera.bearing).toBeCloseTo(170, 0);
+    expect(fZoomOutStart.fovCone.isExitCone).toBe(true);
+    expect(fZoomOutStart.fovCone.yawDeg).toBeCloseTo(170, 1);
+
+    // Mid-travel between cluster 0 and cluster 1 has full HUD with interpolated distance & clock time
+    const travel1 = plan.segments.find((s) => s.id === 'travel-1')!;
+    const fTravelMid = evaluateReplayFrame(plan, (travel1.startSec + travel1.endSec) / 2);
+    expect(fTravelMid.hud.opacity).toBe(1);
+    expect(fTravelMid.hud.distM).toBeGreaterThan(500);
+    expect(fTravelMid.hud.elapsedSec).toBeGreaterThan(600);
+    expect(fTravelMid.hud.clockTimeMs).not.toBeNull();
+
+    // End of finale shows summary card at full opacity
+    const fEnd = evaluateReplayFrame(plan, plan.totalDurationSec);
+    expect(fEnd.phase).toBe('finale');
+    expect(fEnd.finaleOpacity).toBe(1);
+    expect(fEnd.traveledDistM).toBeCloseTo(plan.totalDistanceM, 0);
   });
 });

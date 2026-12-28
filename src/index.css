@@ -2149,4 +2149,369 @@ select {
   white-space: nowrap;
 }
 
+/* Header Replay Launch Button */
+.header-action-btn.replay {
+  background: linear-gradient(135deg, hsla(24, 88%, 54%, 0.24), hsla(36, 90%, 56%, 0.16));
+  border-color: hsla(24, 86%, 58%, 0.65);
+  color: #ffd7b0;
+}
+
+.header-action-btn.replay:hover {
+  background: linear-gradient(135deg, hsla(24, 88%, 54%, 0.38), hsla(36, 90%, 56%, 0.28));
+  border-color: var(--accent-terracotta);
+  color: #fff;
+}
+
+/* Fullscreen Cinematic Hike Replay Stage */
+.replay-stage {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  background: #06090e;
+  overflow: hidden;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.replay-map-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.replay-media-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 10;
+  background: #000;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.replay-media-el,
+.replay-media-demo-wrap,
+.replay-media-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  will-change: transform, opacity;
+}
+
+/* Floating Distance / Time / Altitude HUD Pill (fades completely to 0 during photos/videos) */
+.replay-hud-pill {
+  position: absolute;
+  top: max(16px, env(safe-area-inset-top, 16px));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 20;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 14px;
+  border-radius: var(--radius-pill);
+  background: rgba(11, 15, 22, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  backdrop-filter: blur(12px);
+  color: #f6f4f0;
+  font-family: var(--font-mono);
+  font-size: 0.76rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  max-width: calc(100vw - 88px);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+  pointer-events: none;
+}
+
+.replay-hud-metric {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.replay-hud-metric svg {
+  color: var(--accent-terracotta);
+  flex-shrink: 0;
+}
+
+.replay-hud-clock {
+  color: rgba(240, 236, 228, 0.72);
+  font-weight: 500;
+}
+
+.replay-hud-sep {
+  color: rgba(255, 255, 255, 0.28);
+}
+
+/* Top-right auto-hiding Exit button */
+.replay-exit-btn {
+  position: absolute;
+  top: max(14px, env(safe-area-inset-top, 14px));
+  right: max(14px, env(safe-area-inset-right, 14px));
+  z-index: 30;
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  background: rgba(11, 15, 22, 0.76);
+  backdrop-filter: blur(10px);
+  color: #f6f4f0;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 220ms ease, transform 140ms ease, border-color 140ms ease;
+}
+
+.replay-exit-btn.visible {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.replay-exit-btn:hover {
+  border-color: var(--accent-terracotta);
+  transform: scale(1.06);
+}
+
+/* Auto-hiding bottom cinema control bar */
+.replay-controls-bar {
+  position: absolute;
+  left: 50%;
+  bottom: max(18px, env(safe-area-inset-bottom, 18px));
+  transform: translateX(-50%) translateY(10px);
+  z-index: 30;
+  width: min(520px, calc(100vw - 24px));
+  background: rgba(11, 15, 22, 0.8);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  backdrop-filter: blur(14px);
+  border-radius: 16px;
+  padding: 10px 14px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 240ms ease, transform 240ms ease;
+}
+
+.replay-controls-bar.visible {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0);
+  pointer-events: auto;
+}
+
+.replay-controls-bar.hidden-finale {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: none;
+}
+
+.replay-scrub-wrap {
+  position: relative;
+  height: 20px;
+  display: flex;
+  align-items: center;
+}
+
+.replay-scrubber {
+  width: 100%;
+  appearance: none;
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.22);
+  accent-color: var(--accent-terracotta);
+  cursor: pointer;
+  position: relative;
+  z-index: 2;
+}
+
+.replay-tick-track {
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  top: 50%;
+  height: 0;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.replay-stop-tick {
+  position: absolute;
+  top: -4px;
+  width: 6px;
+  height: 6px;
+  margin-left: -3px;
+  border-radius: 50%;
+  background: #ffd19c;
+  box-shadow: 0 0 6px rgba(249, 115, 22, 0.85);
+}
+
+.replay-controls-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.replay-ctrl-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.replay-ctrl-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.08);
+  color: #f6f4f0;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease;
+}
+
+.replay-ctrl-btn:hover {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.replay-ctrl-btn.primary {
+  width: 38px;
+  height: 38px;
+  background: var(--accent-terracotta);
+  border-color: rgba(255, 255, 255, 0.26);
+  color: #fff;
+}
+
+.replay-chip-btn {
+  height: 32px;
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.08);
+  color: #f6f4f0;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+}
+
+.replay-chip-btn:hover {
+  border-color: var(--accent-terracotta);
+}
+
+/* Hike Summary Finale Card */
+.replay-finale-wrap {
+  position: absolute;
+  inset: 0;
+  z-index: 25;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  padding: 20px 16px max(28px, env(safe-area-inset-bottom, 28px));
+  pointer-events: none;
+}
+
+.replay-finale-card {
+  width: min(440px, 100%);
+  background: rgba(11, 15, 22, 0.86);
+  border: 1px solid rgba(255, 196, 140, 0.34);
+  backdrop-filter: blur(16px);
+  border-radius: 18px;
+  padding: 18px 18px 16px;
+  box-shadow: 0 20px 48px rgba(0, 0, 0, 0.62);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  pointer-events: auto;
+}
+
+.replay-finale-eyebrow {
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--accent-terracotta);
+}
+
+.replay-finale-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.replay-finale-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.replay-finale-val {
+  font-family: var(--font-mono);
+  font-size: 1.08rem;
+  font-weight: 700;
+  color: #fff;
+}
+
+.replay-finale-lbl {
+  font-size: 0.7rem;
+  color: rgba(240, 236, 228, 0.72);
+}
+
+.replay-finale-actions {
+  display: flex;
+  gap: 10px;
+}
+
+.replay-finale-btn {
+  flex: 1;
+  height: 40px;
+  border-radius: 11px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(255, 255, 255, 0.08);
+  color: #f6f4f0;
+  font-weight: 600;
+  font-size: 0.84rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  cursor: pointer;
+}
+
+.replay-finale-btn.primary {
+  background: var(--accent-terracotta);
+  border-color: rgba(255, 255, 255, 0.25);
+  color: #fff;
+}
+
+@media (max-width: 560px) {
+  .replay-hud-pill {
+    left: 12px;
+    right: 62px;
+    transform: none;
+    max-width: none;
+    justify-content: center;
+    font-size: 0.67rem;
+    padding: 6px 10px;
+    gap: 5px;
+    overflow: hidden;
+  }
+}
+
 

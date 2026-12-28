@@ -4,6 +4,7 @@ import {
   Columns2,
   Compass,
   Eye,
+  Film,
   Home,
   Layers,
   Map as MapIcon,
@@ -87,6 +88,7 @@ import { ControlDrawer, type DrawerTab } from './components/ControlDrawer';
 import { HikeMap3D } from './components/HikeMap3D';
 import { ElevationProfile } from './components/ElevationProfile';
 import { OnboardingView, type ImportProgress } from './components/OnboardingView';
+import { HikeReplayModal } from './components/HikeReplayModal';
 
 const PLAYBACK_SPEEDS = [0.25, 0.5, 1, 1.5];
 const RELIEF_LEVELS = [1.0, 1.25, 1.5];
@@ -215,6 +217,7 @@ export default function App() {
 
   const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
   const [drawerTab, setDrawerTab] = useState<DrawerTab>('viewpoints');
+  const [replayOpen, setReplayOpen] = useState<boolean>(false);
   const [interactionMode, setInteractionMode] = useState<InteractionMode>('view');
   const [landmarkTargetId, setLandmarkTargetId] = useState<string>('');
   const autoTrackedIdsRef = useRef<Set<string>>(new Set());
@@ -1455,7 +1458,7 @@ export default function App() {
 
   // Keyboard shortcuts
   useEffect(() => {
-    if (!activeViewpoint) return;
+    if (!activeViewpoint || replayOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.target as HTMLElement)?.tagName === 'INPUT' || (e.target as HTMLElement)?.tagName === 'SELECT') {
         return;
@@ -1475,7 +1478,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeViewpoint]);
+  }, [activeViewpoint, replayOpen]);
 
   const compassMarkers = useMemo(
     () =>
@@ -1512,6 +1515,15 @@ export default function App() {
 
   return (
     <div className={`app-shell ${drawerOpen ? 'drawer-open' : ''}`}>
+      {replayOpen && (
+        <HikeReplayModal
+          viewpoints={viewpoints}
+          hikeRoute={hikeRoute}
+          demField={demField}
+          terrainExaggeration={terrainExaggeration}
+          onClose={() => setReplayOpen(false)}
+        />
+      )}
       {importProgress && (
         <div className="import-progress-overlay" role="status" aria-live="polite">
           <div className="import-progress-card modal">
@@ -1596,6 +1608,20 @@ export default function App() {
         </div>
 
         <div className="header-right">
+          <button
+            type="button"
+            id="btn-open-replay"
+            className="header-action-btn replay"
+            onClick={() => {
+              setIsPlaying(false);
+              setDrawerOpen(false);
+              setReplayOpen(true);
+            }}
+            title="Launch fullscreen cinematic hike replay"
+          >
+            <Film size={15} />
+            <span>Replay</span>
+          </button>
           <button
             type="button"
             id="btn-open-calibrate"
