@@ -12,6 +12,11 @@ import type {
   Viewpoint,
 } from '../types';
 import { EARTH_RADIUS_M } from '../engine/geo';
+import {
+  Crisp3DVectorLayer,
+  type CrispGeoPoint,
+  type CrispPolylineSpec,
+} from '../engine/crispVectorLayer';
 
 // Point MapLibre GL v6 at the Vite-bundled ES module worker so map.on('load') fires reliably
 maplibregl.setWorkerUrl(maplibreWorkerUrl);
@@ -33,38 +38,6 @@ interface HikeMap3DProps {
 
 const DEG2RAD = Math.PI / 180;
 const RAD2DEG = 180 / Math.PI;
-
-function destinationPoint(lat: number, lon: number, bearingDeg: number, distM: number): [number, number] {
-  const b = bearingDeg * DEG2RAD;
-  const dLat = (distM * Math.cos(b)) / EARTH_RADIUS_M;
-  const dLon = (distM * Math.sin(b)) / (EARTH_RADIUS_M * Math.cos(lat * DEG2RAD));
-  return [lon + dLon * RAD2DEG, lat + dLat * RAD2DEG];
-}
-
-function buildFovConeFeature(lat: number, lon: number, yawDeg: number, hfovDeg: number, radiusM = 1900) {
-  const coords: Array<[number, number]> = [[lon, lat]];
-  const steps = 16;
-  const start = yawDeg - hfovDeg / 2;
-  for (let i = 0; i <= steps; i++) {
-    const az = start + (hfovDeg * i) / steps;
-    coords.push(destinationPoint(lat, lon, az, radiusM));
-  }
-  coords.push([lon, lat]);
-
-  return {
-    type: 'FeatureCollection' as const,
-    features: [
-      {
-        type: 'Feature' as const,
-        properties: {},
-        geometry: {
-          type: 'Polygon' as const,
-          coordinates: [coords],
-        },
-      },
-    ],
-  };
-}
 
 function createHighFidelity3DStyle(exaggeration: number): maplibregl.StyleSpecification {
   return {
@@ -197,6 +170,7 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
+  const crispLayerRef = useRef<Crisp3DVectorLayer | null>(null);
   const markersRef = useRef<TrackedStopMarker[]>([]);
   const exaggerationRef = useRef<number>(terrainExaggeration);
   const [mapReady, setMapReady] = useState(false);
@@ -239,12 +213,12 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
     map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'top-right');
 
     const attachLayers = () => {
-      if (map.getSource('hike-route')) {
+      if (map.getSource('summit-peaks')) {
         setMapReady(true);
         return;
       }
 
-      // Nearby OSM walking trails (clean crisp vector trails over 3D terrain)
+      // Nearby OSM walking trails (fades out at extreme close-up zoom so MapLibre's terrain-draped RTT never blurs)
       map.addSource('trail-network', {
         type: 'geojson',
         data: { type: 'FeatureCollection', features: [] },
@@ -254,8 +228,9 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
         type: 'line',
         source: 'trail-network',
         paint: {
-          'line-color': 'rgba(12, 16, 22, 0.55)',
-          'line-width': ['interpolate', ['linear'], ['zoom'], 11, 2.2, 15, 2.8, 18, 1.4],
+          'line-color': '#0c1016',
+          'line-opacity': ['interpolate', ['linear'], ['zoom'], 15.5, 0.55, 17.5, 0.16, 18.5, 0.0],
+          'line-width': ['interpolate', ['linear'], ['zoom'], 11, 2.2, 15, 2.6, 18, 1.2],
         },
       });
       map.addLayer({
@@ -263,72 +238,21 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
         type: 'line',
         source: 'trail-network',
         paint: {
-          'line-color': 'rgba(246, 232, 198, 0.72)',
-          'line-width': ['interpolate', ['linear'], ['zoom'], 11, 1.2, 15, 1.5, 18, 0.75],
+          'line-color': '#f6e8c6',
+          'line-opacity': ['interpolate', ['linear'], ['zoom'], 15.5, 0.72, 17.5, 0.22, 18.5, 0.0],
+          'line-width': ['interpolate', ['linear'], ['zoom'], 11, 1.2, 15, 1.4, 18, 0.7],
           'line-dasharray': [3, 2.5],
         },
       });
 
-      // Reconstructed walked route (distance/zoom-scaled glow + casing + core)
-      map.addSource('hike-route', {
-        type: 'geojson',
-        data: { type: 'FeatureCollection', features: [] },
-      });
-      map.addLayer({
-        id: 'hike-route-glow',
-        type: 'line',
-        source: 'hike-route',
-        layout: { 'line-join': 'round', 'line-cap': 'round' },
-        paint: {
-          'line-color': 'rgba(235, 118, 56, 0.44)',
-          'line-width': ['interpolate', ['linear'], ['zoom'], 11, 7.5, 14.5, 6.8, 17, 3.6, 19, 1.8],
-          'line-blur': ['interpolate', ['linear'], ['zoom'], 11, 3.5, 16, 2.4, 19, 1.0],
-        },
-      });
-      map.addLayer({
-        id: 'hike-route-casing',
-        type: 'line',
-        source: 'hike-route',
-        layout: { 'line-join': 'round', 'line-cap': 'round' },
-        paint: {
-          'line-color': '#1a120d',
-          'line-width': ['interpolate', ['linear'], ['zoom'], 11, 4.0, 14.5, 3.8, 17, 2.2, 19, 1.1],
-        },
-      });
-      map.addLayer({
-        id: 'hike-route-line',
-        type: 'line',
-        source: 'hike-route',
-        layout: { 'line-join': 'round', 'line-cap': 'round' },
-        paint: {
-          'line-color': '#ff8c4a',
-          'line-width': ['interpolate', ['linear'], ['zoom'], 11, 2.6, 14.5, 2.5, 17, 1.5, 19, 0.75],
-        },
-      });
-
-      // Live active camera FOV cone
-      map.addSource('camera-fov', {
-        type: 'geojson',
-        data: { type: 'FeatureCollection', features: [] },
-      });
-      map.addLayer({
-        id: 'camera-fov-fill',
-        type: 'fill',
-        source: 'camera-fov',
-        paint: {
-          'fill-color': '#4cb8a0',
-          'fill-opacity': 0.26,
-        },
-      });
-      map.addLayer({
-        id: 'camera-fov-outline',
-        type: 'line',
-        source: 'camera-fov',
-        paint: {
-          'line-color': '#6ef0d2',
-          'line-width': ['interpolate', ['linear'], ['zoom'], 11, 1.4, 15, 1.3, 18, 0.75],
-        },
-      });
+      // Native-resolution 3D WebGL vector layer for the walked route + live camera FOV cone.
+      // Draws directly to the native framebuffer with 3D depth testing (bypassing MapLibre's
+      // low-resolution terrain RTT rasterization) so trails and view cones stay razor-sharp at any zoom.
+      if (!map.getLayer('explore-crisp-vectors')) {
+        const crispLayer = new Crisp3DVectorLayer('explore-crisp-vectors', terrainExaggeration, is3D);
+        crispLayerRef.current = crispLayer;
+        map.addLayer(crispLayer);
+      }
 
       // Elevation profile hover scrub dot (viewport-scaled so 3D pitch never blows up foreground dots)
       map.addSource('hover-dot', {
@@ -371,10 +295,23 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
       setMapReady(true);
     };
 
+    // Re-sample 3D DEM elevations for the crisp WebGL route & cone once terrain tiles stream in
+    let demRefreshTimer: number | null = null;
+    const onSourceData = (ev: maplibregl.MapSourceDataEvent) => {
+      if (ev.sourceId !== 'mapterhorn-dem') return;
+      if (demRefreshTimer !== null) return;
+      demRefreshTimer = window.setTimeout(() => {
+        demRefreshTimer = null;
+        crispLayerRef.current?.invalidateTerrainElevations();
+      }, 220);
+    };
+    map.on('sourcedata', onSourceData);
+
     if (map.isStyleLoaded()) {
       attachLayers();
     } else {
       map.on('styledata', attachLayers);
+      map.on('style.load', attachLayers);
       map.on('load', attachLayers);
     }
 
@@ -386,9 +323,12 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
     resizeObserver.observe(container);
 
     return () => {
+      if (demRefreshTimer !== null) window.clearTimeout(demRefreshTimer);
+      map.off('sourcedata', onSourceData);
       resizeObserver.disconnect();
       markersRef.current.forEach((m) => m.marker.remove());
       markersRef.current = [];
+      crispLayerRef.current = null;
       map.remove();
       mapRef.current = null;
       setMapReady(false);
@@ -429,10 +369,11 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
     const map = mapRef.current;
     if (!map || !mapReady) return;
     map.setTerrain(is3D ? { source: 'mapterhorn-dem', exaggeration: terrainExaggeration } : null);
+    crispLayerRef.current?.setTerrainMode(is3D, terrainExaggeration);
     map.easeTo({ pitch: is3D ? 62 : 0, duration: 500 });
   }, [is3D, terrainExaggeration, mapReady]);
 
-  // Sync trail network, reconstructed hike route, and peaks GeoJSON
+  // Sync trail network, crisp 3D hike route, and peaks GeoJSON
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
@@ -455,19 +396,47 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
       });
     }
 
-    const routeSrc = map.getSource('hike-route') as maplibregl.GeoJSONSource | undefined;
-    if (routeSrc) {
-      routeSrc.setData({
-        type: 'FeatureCollection',
-        features: hikeRoute.legs.map((leg) => ({
-          type: 'Feature',
-          properties: { mode: leg.mode },
-          geometry: {
-            type: 'LineString',
-            coordinates: leg.coords.map((c) => [c.lon, c.lat]),
+    const crispLayer = crispLayerRef.current;
+    if (crispLayer) {
+      const routePoints: CrispGeoPoint[] =
+        hikeRoute.stats.profile.length >= 2
+          ? hikeRoute.stats.profile.map((p) => ({ lat: p.lat, lon: p.lon, altM: p.altM }))
+          : hikeRoute.fullPath.map((c) => ({ lat: c.lat, lon: c.lon, altM: activeViewpoint.location.alt }));
+
+      const polylines: CrispPolylineSpec[] = [];
+      if (routePoints.length >= 2) {
+        polylines.push(
+          {
+            id: 'explore-route-glow',
+            points: routePoints,
+            color: [0.922, 0.463, 0.22],
+            opacity: 0.42,
+            widthPx: 9.0,
+            softGlow: true,
+            hoverM: 1.3,
+            minWidthScale: 0.58,
           },
-        })),
-      });
+          {
+            id: 'explore-route-casing',
+            points: routePoints,
+            color: [0.102, 0.071, 0.051],
+            opacity: 0.92,
+            widthPx: 4.5,
+            hoverM: 1.5,
+            minWidthScale: 0.58,
+          },
+          {
+            id: 'explore-route-core',
+            points: routePoints,
+            color: [1.0, 0.549, 0.29],
+            opacity: 1.0,
+            widthPx: 2.7,
+            hoverM: 1.7,
+            minWidthScale: 0.58,
+          }
+        );
+      }
+      crispLayer.setPolylines(polylines);
     }
 
     const peaksSrc = map.getSource('summit-peaks') as maplibregl.GeoJSONSource | undefined;
@@ -484,19 +453,34 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
         })),
       });
     }
-  }, [trailGraph, hikeRoute, peaks, mapReady]);
+  }, [trailGraph, hikeRoute, peaks, activeViewpoint.location.alt, mapReady]);
 
-  // Update live rotating camera FOV cone
+  // Update live rotating native-resolution 3D camera FOV cone
   useEffect(() => {
-    const map = mapRef.current;
-    if (!map || !mapReady) return;
-    const fovSrc = map.getSource('camera-fov') as maplibregl.GeoJSONSource | undefined;
-    if (fovSrc) {
-      fovSrc.setData(
-        buildFovConeFeature(activeViewpoint.location.lat, activeViewpoint.location.lon, yawDeg, hfovDeg)
-      );
-    }
-  }, [activeViewpoint.location.lat, activeViewpoint.location.lon, yawDeg, hfovDeg, mapReady]);
+    const crispLayer = crispLayerRef.current;
+    if (!crispLayer || !mapReady) return;
+    crispLayer.setCone({
+      lat: activeViewpoint.location.lat,
+      lon: activeViewpoint.location.lon,
+      altM: activeViewpoint.location.alt,
+      yawDeg,
+      hfovDeg,
+      radiusM: 1450,
+      fillColor: [0.298, 0.722, 0.627],
+      fillOpacity: 0.28,
+      outlineColor: [0.431, 0.941, 0.824],
+      outlineOpacity: 0.92,
+      outlineWidthPx: 1.5,
+      hoverM: 1.2,
+    });
+  }, [
+    activeViewpoint.location.lat,
+    activeViewpoint.location.lon,
+    activeViewpoint.location.alt,
+    yawDeg,
+    hfovDeg,
+    mapReady,
+  ]);
 
   // Update elevation profile hover dot on the 3D trail
   useEffect(() => {

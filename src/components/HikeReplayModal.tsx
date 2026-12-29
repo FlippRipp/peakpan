@@ -24,11 +24,15 @@ import {
   evaluateReplayFrame,
   lerp,
   lerpAngleDeg,
-  offsetLatLon,
   type ReplayCameraState,
   type ReplayFrameState,
   type ReplayStopItem,
 } from '../engine/replayTimeline';
+import {
+  Crisp3DVectorLayer,
+  type CrispGeoPoint,
+  type CrispPolylineSpec,
+} from '../engine/crispVectorLayer';
 import { drawAtmosphericDemoFrame } from '../engine/demoRenderer';
 
 maplibregl.setWorkerUrl(maplibreWorkerUrl);
@@ -273,57 +277,6 @@ function computeBeaconMetrics(dist3DM: number): {
     op: Math.round(fade * 25) / 25,
     hr: Math.round(9.8 * scale * 20) / 20,
     hop: Math.round(0.48 * fade * 25) / 25,
-  };
-}
-
-function buildConeGeoJson(
-  lat: number,
-  lon: number,
-  yawDeg: number,
-  hfovDeg: number,
-  pulse: number,
-  maxRadiusM = 280
-) {
-  const radiusM = Math.max(14, maxRadiusM * (0.42 + 0.58 * pulse));
-  const steps = 18;
-  const start = yawDeg - hfovDeg / 2;
-  const ring: Array<[number, number]> = [[lon, lat]];
-  for (let i = 0; i <= steps; i++) {
-    const az = start + (hfovDeg * i) / steps;
-    const pt = offsetLatLon(lat, lon, az, radiusM);
-    ring.push([pt.lon, pt.lat]);
-  }
-  ring.push([lon, lat]);
-
-  const tip = offsetLatLon(lat, lon, yawDeg, radiusM * 1.06);
-
-  return {
-    cone: {
-      type: 'FeatureCollection' as const,
-      features: [
-        {
-          type: 'Feature' as const,
-          properties: {},
-          geometry: { type: 'Polygon' as const, coordinates: [ring] },
-        },
-      ],
-    },
-    ray: {
-      type: 'FeatureCollection' as const,
-      features: [
-        {
-          type: 'Feature' as const,
-          properties: {},
-          geometry: {
-            type: 'LineString' as const,
-            coordinates: [
-              [lon, lat],
-              [tip.lon, tip.lat],
-            ],
-          },
-        },
-      ],
-    },
   };
 }
 
@@ -587,8 +540,13 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
   const lastBeaconSyncMsRef = useRef<number>(0);
   const lastStopsSyncMsRef = useRef<number>(0);
   const lastBeaconVisibleRef = useRef<boolean | null>(null);
+  const fullGhostPoints = useMemo<CrispGeoPoint[]>(
+    () => plan.samples.map((s) => ({ lat: s.lat, lon: s.lon, altM: s.altM })),
+    [plan.samples]
+  );
+
+  const crispLayerRef = useRef<Crisp3DVectorLayer | null>(null);
   const lastConeGeoKeyRef = useRef<string>('');
-  const lastConeOpacityRef = useRef<number>(-1);
   const lastIconScaleRef = useRef<number>(-1);
   const lastGroundQueryRef = useRef<{ ms: number; lat: number; lon: number; alt: number | null }>({
     ms: 0,
@@ -848,33 +806,10 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
     mapRef.current = map;
 
     const setupReplayLayers = () => {
-      if (map.getSource('replay-ghost')) {
+      if (map.getSource('replay-stops')) {
         setMapReady(true);
         return;
       }
-      const fullRouteCoords = plan.samples.map((s) => [s.lon, s.lat]);
-
-      map.addSource('replay-ghost', {
-        type: 'geojson',
-        data: {
-          type: 'FeatureCollection',
-          features:
-            fullRouteCoords.length >= 2
-              ? [
-                  {
-                    type: 'Feature',
-                    properties: {},
-                    geometry: { type: 'LineString', coordinates: fullRouteCoords },
-                  },
-                ]
-              : [],
-        },
-      });
-
-      map.addSource('replay-traveled', {
-        type: 'geojson',
-        data: { type: 'FeatureCollection', features: [] },
-      });
 
       map.addSource('replay-stops', {
         type: 'geojson',
@@ -888,105 +823,19 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
         },
       });
 
-      map.addSource('replay-fov-cone', {
-        type: 'geojson',
-        data: { type: 'FeatureCollection', features: [] },
-      });
-
-      map.addSource('replay-fov-ray', {
-        type: 'geojson',
-        data: { type: 'FeatureCollection', features: [] },
-      });
-
       map.addSource('replay-beacon', {
         type: 'geojson',
         data: { type: 'FeatureCollection', features: [] },
       });
 
-      // All terrain-draped RTT layers are kept contiguous (single FBO stack -> 2x faster on mobile!)
-      map.addLayer({
-        id: 'replay-ghost-line',
-        type: 'line',
-        source: 'replay-ghost',
-        layout: { 'line-join': 'round', 'line-cap': 'round' },
-        paint: {
-          'line-color': 'rgba(255, 255, 255, 0.34)',
-          'line-width': 2.0,
-          'line-dasharray': [2.2, 2.2],
-        },
-      });
+      // Native-resolution, depth-tested 3D WebGL vector layer for trail lines & view cones:
+      // renders directly to screen pixels (never baked into blurry terrain tile RTT textures!)
+      // and avoids RTT terrain flushes completely!
+      const crispLayer = new Crisp3DVectorLayer('replay-crisp-vectors', terrainExaggeration, true);
+      crispLayerRef.current = crispLayer;
+      map.addLayer(crispLayer);
 
-      map.addLayer({
-        id: 'replay-traveled-glow',
-        type: 'line',
-        source: 'replay-traveled',
-        layout: { 'line-join': 'round', 'line-cap': 'round' },
-        paint: {
-          'line-color': '#f97316',
-          'line-width': 8.5,
-          'line-blur': 4.0,
-          'line-opacity': 0.5,
-        },
-      });
-
-      map.addLayer({
-        id: 'replay-traveled-casing',
-        type: 'line',
-        source: 'replay-traveled',
-        layout: { 'line-join': 'round', 'line-cap': 'round' },
-        paint: {
-          'line-color': '#18100a',
-          'line-width': 4.8,
-          'line-opacity': 0.72,
-        },
-      });
-
-      map.addLayer({
-        id: 'replay-traveled-core',
-        type: 'line',
-        source: 'replay-traveled',
-        layout: { 'line-join': 'round', 'line-cap': 'round' },
-        paint: {
-          'line-color': '#ffa852',
-          'line-width': 3.0,
-          'line-opacity': 0.96,
-        },
-      });
-
-      map.addLayer({
-        id: 'replay-fov-fill',
-        type: 'fill',
-        source: 'replay-fov-cone',
-        paint: {
-          'fill-color': '#ffb648',
-          'fill-opacity': 0,
-        },
-      });
-
-      map.addLayer({
-        id: 'replay-fov-outline',
-        type: 'line',
-        source: 'replay-fov-cone',
-        paint: {
-          'line-color': '#ffe2a6',
-          'line-width': 1.8,
-          'line-opacity': 0,
-        },
-      });
-
-      map.addLayer({
-        id: 'replay-fov-ray-line',
-        type: 'line',
-        source: 'replay-fov-ray',
-        layout: { 'line-cap': 'round' },
-        paint: {
-          'line-color': '#ffffff',
-          'line-width': 2.0,
-          'line-opacity': 0,
-        },
-      });
-
-      // Live GPU vector circle layers rendered AFTER all RTT layers:
+      // Live GPU vector circle layers rendered AFTER crisp 3D trail & cone vectors:
       // 'circle-pitch-scale': 'viewport' prevents MapLibre's (camera_to_center / gl_Position.w)
       // shader from blowing up close dots by 50-200x on pitched horizon cameras, while per-feature
       // ['get', ...] expressions drive exact 3D Euclidean distance scaling with zero RTT flushes!
@@ -1039,6 +888,18 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
       setMapReady(true);
     };
 
+    let lastDemRefreshMs = 0;
+    const onSourceData = (e: maplibregl.MapSourceDataEvent) => {
+      if (e.sourceId === 'mapterhorn-dem' && e.isSourceLoaded) {
+        const now = performance.now();
+        if (now - lastDemRefreshMs >= 300) {
+          lastDemRefreshMs = now;
+          crispLayerRef.current?.invalidateTerrainElevations();
+        }
+      }
+    };
+    map.on('sourcedata', onSourceData);
+
     if (map.isStyleLoaded()) {
       setupReplayLayers();
     } else {
@@ -1051,9 +912,11 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
     ro.observe(host);
 
     return () => {
+      map.off('sourcedata', onSourceData);
       ro.disconnect();
       map.remove();
       mapRef.current = null;
+      crispLayerRef.current = null;
       dampedCamRef.current = null;
       setMapReady(false);
     };
@@ -1242,11 +1105,9 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
       if (!mapReady) return;
 
       // True 3D physical distance scaling for ALL map UI elements:
-      // 1) Each stop dot & the trail beacon use viewport-scaled GPU circles driven by their own
-      //    exact 3D Euclidean distance from the camera eye (zero MapLibre pitch-scale blowup,
-      //    zero terrain RTT flushes!).
-      // 2) Draped RTT trail lines & FOV outline use perspective-ratio correction (D_trail / D_mapCenter)
-      //    so horizon-pitched or low cameras never magnify tile-baked line pixels!
+      // 1) Trail lines & FOV view cone render LIVE at native screen resolution via Crisp3DVectorLayer
+      //    (never baked into blurry terrain tile RTT textures, zero RTT flushes!).
+      // 2) Stop dots & beacon render LIVE via viewport-scaled GPU circles with exact 3D distance radii.
       const cosLat = Math.max(0.2, Math.cos((cam.eyeLat * Math.PI) / 180));
       const dist3DM = (lat: number, lon: number, altM: number) => {
         const horizM = Math.hypot((lat - cam.eyeLat) * 111320, (lon - cam.eyeLon) * 111320 * cosLat);
@@ -1256,47 +1117,91 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
 
       const beaconDist3D = dist3DM(f.beacon.lat, f.beacon.lon, f.beacon.altM);
       const camAboveTrailM = Math.max(0, safeEyeAltM - f.beacon.altM * terrainExaggeration);
+      const closeDistM = Math.min(beaconDist3D, Math.max(camAboveTrailM * 1.55, 12));
 
-      // Compute MapLibre's map-center distance at current zoom & vfov so we can cancel
-      // the exact 3D perspective magnification (mapCenterDistM / trailDist3D) on RTT lines!
-      const currentZoom = map.getZoom();
-      const mpp = (78271.51696 * cosLat) / Math.pow(2, currentZoom);
-      const viewH = Math.max(240, mapHostRef.current?.clientHeight || window.innerHeight || 720);
-      const focalPx = viewH / (2 * Math.tan(((cam.vfovDeg * Math.PI) / 180) * 0.5));
-      const mapCenterDistM = Math.max(20, focalPx * mpp);
-
-      const perspRatio = Math.max(0.06, Math.min(1.15, beaconDist3D / mapCenterDistM));
-      const closeDistM = Math.min(beaconDist3D, Math.max(camAboveTrailM * 1.6, 14));
-      const closeTrailTaper = smoothstep01(24, 155, closeDistM);
-      const rawLineScale = perspRatio * (0.2 + 0.8 * closeTrailTaper);
-      const lineScale = Math.round(rawLineScale * 16) / 16;
-      const trailFade = Math.round(smoothstep01(26, 78, closeDistM) * 16) / 16;
+      // Smooth screen-space distance taper: razor-sharp at every zoom, gently slimming & fading
+      // right before eye-level arrival so lines never crowd the foreground!
+      const closeTaper = smoothstep01(18, 130, closeDistM);
+      const lineScale = Math.round((0.56 + 0.44 * closeTaper) * 20) / 20;
+      const trailFade = Math.round(smoothstep01(18, 56, closeDistM) * 20) / 20;
       const scaleKey = lineScale * 100 + trailFade;
 
-      if (snapCamera || lastIconScaleRef.current !== scaleKey) {
+      const distDelta = Math.abs(f.traveledDistM - lastTrailSyncDistRef.current);
+      const scaleChanged = lastIconScaleRef.current !== scaleKey;
+      const shouldSyncTrail =
+        snapCamera ||
+        scaleChanged ||
+        (f.phase === 'zoom-in' && distDelta >= 1.2 && nowMs - lastTrailSyncMsRef.current >= 33) ||
+        (f.phase === 'media' && distDelta >= 0.5) ||
+        (distDelta >= 6 && nowMs - lastTrailSyncMsRef.current >= 45);
+
+      const crispLayer = crispLayerRef.current;
+      if (crispLayer && shouldSyncTrail) {
         lastIconScaleRef.current = scaleKey;
-        if (map.getLayer('replay-traveled-glow')) {
-          map.setPaintProperty('replay-traveled-glow', 'line-width', Math.max(0.4, 8.0 * lineScale));
-          map.setPaintProperty('replay-traveled-glow', 'line-blur', Math.max(0.4, 3.6 * lineScale));
-          map.setPaintProperty('replay-traveled-glow', 'line-opacity', 0.46 * trailFade);
+        lastTrailSyncMsRef.current = nowMs;
+        lastTrailSyncDistRef.current = f.traveledDistM;
+
+        const polylines: CrispPolylineSpec[] = [];
+        if (trailFade > 0.01) {
+          if (fullGhostPoints.length >= 2) {
+            polylines.push({
+              id: 'ghost',
+              points: fullGhostPoints,
+              color: [1, 1, 1],
+              opacity: 0.36 * trailFade,
+              widthPx: 2.1 * lineScale,
+              dashPx: [7, 7],
+              hoverM: 1.0,
+              minWidthScale: 0.58,
+            });
+          }
+
+          const traveledPts: CrispGeoPoint[] = [];
+          for (const s of plan.samples) {
+            if (s.distM <= f.traveledDistM) {
+              traveledPts.push({ lat: s.lat, lon: s.lon, altM: s.altM });
+            } else {
+              break;
+            }
+          }
+          if (f.traveledDistM > 0.5) {
+            traveledPts.push({ lat: f.beacon.lat, lon: f.beacon.lon, altM: f.beacon.altM });
+          }
+
+          if (traveledPts.length >= 2) {
+            polylines.push(
+              {
+                id: 'traveled-glow',
+                points: traveledPts,
+                color: [0.976, 0.451, 0.086],
+                opacity: 0.44 * trailFade,
+                widthPx: 11.0 * lineScale,
+                softGlow: true,
+                hoverM: 1.1,
+                minWidthScale: 0.56,
+              },
+              {
+                id: 'traveled-casing',
+                points: traveledPts,
+                color: [0.094, 0.063, 0.039],
+                opacity: 0.82 * trailFade,
+                widthPx: 5.5 * lineScale,
+                hoverM: 1.25,
+                minWidthScale: 0.6,
+              },
+              {
+                id: 'traveled-core',
+                points: traveledPts,
+                color: [1.0, 0.659, 0.322],
+                opacity: 0.98 * trailFade,
+                widthPx: 3.4 * lineScale,
+                hoverM: 1.4,
+                minWidthScale: 0.6,
+              }
+            );
+          }
         }
-        if (map.getLayer('replay-traveled-casing')) {
-          map.setPaintProperty('replay-traveled-casing', 'line-width', Math.max(0.4, 4.6 * lineScale));
-          map.setPaintProperty('replay-traveled-casing', 'line-opacity', 0.72 * trailFade);
-        }
-        if (map.getLayer('replay-traveled-core')) {
-          map.setPaintProperty('replay-traveled-core', 'line-width', Math.max(0.35, 2.9 * lineScale));
-          map.setPaintProperty('replay-traveled-core', 'line-opacity', 0.96 * trailFade);
-        }
-        if (map.getLayer('replay-ghost-line')) {
-          map.setPaintProperty('replay-ghost-line', 'line-width', Math.max(0.35, 1.9 * lineScale));
-          map.setPaintProperty('replay-ghost-line', 'line-opacity', 0.8 * trailFade);
-        }
-        if (map.getLayer('replay-fov-outline')) {
-          const fovWidth = Math.max(0.4, 1.8 * lineScale);
-          map.setPaintProperty('replay-fov-outline', 'line-width', fovWidth);
-          map.setPaintProperty('replay-fov-ray-line', 'line-width', fovWidth * 1.05);
-        }
+        crispLayer.setPolylines(polylines);
       }
 
       // Per-stop true 3D distance-scaled dots (~15Hz; live circle layer so zero RTT flushes!)
@@ -1315,46 +1220,6 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
                 geometry: { type: 'Point', coordinates: [c.lon, c.lat] },
               };
             }),
-          });
-        }
-      }
-
-      // Throttle full polyline GeoJSON worker serialization (~11Hz / >=14m during travel,
-      // tighter >=1.5m flush during zoom-in arrival so the trail visually touches the stop!)
-      const distDelta = Math.abs(f.traveledDistM - lastTrailSyncDistRef.current);
-      const shouldSyncTrail =
-        snapCamera ||
-        (f.phase === 'zoom-in' && distDelta >= 1.5 && nowMs - lastTrailSyncMsRef.current >= 45) ||
-        (f.phase === 'media' && distDelta >= 0.5) ||
-        (distDelta >= 14 && nowMs - lastTrailSyncMsRef.current >= 90);
-      if (shouldSyncTrail) {
-        lastTrailSyncMsRef.current = nowMs;
-        lastTrailSyncDistRef.current = f.traveledDistM;
-        const traveledSrc = map.getSource('replay-traveled') as maplibregl.GeoJSONSource | undefined;
-        if (traveledSrc) {
-          const coords: Array<[number, number]> = [];
-          for (const s of plan.samples) {
-            if (s.distM <= f.traveledDistM) {
-              coords.push([s.lon, s.lat]);
-            } else {
-              break;
-            }
-          }
-          if (f.traveledDistM > 0.5) {
-            coords.push([f.beacon.lon, f.beacon.lat]);
-          }
-          traveledSrc.setData({
-            type: 'FeatureCollection',
-            features:
-              coords.length >= 2
-                ? [
-                    {
-                      type: 'Feature',
-                      properties: {},
-                      geometry: { type: 'LineString', coordinates: coords },
-                    },
-                  ]
-                : [],
           });
         }
       }
@@ -1383,52 +1248,46 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
         }
       }
 
-      // Directional FOV orientation cone: distance-scale radius & fade cleanly at very close range
+      // Native-resolution WebGL 3D FOV orientation cone (razor-sharp at every zoom level!)
       const activeCluster = plan.clusters[f.activeClusterIndex];
       const coneAltM = activeCluster ? activeCluster.altM : f.beacon.altM;
       const coneDist3D = dist3DM(f.fovCone.lat, f.fovCone.lon, coneAltM);
-      const coneMaxRadiusM = Math.round(Math.max(18, Math.min(260, coneDist3D * 0.58)) / 10) * 10;
-      const coneDistFade = smoothstep01(24, 72, coneDist3D);
-      const coneActive = f.fovCone.visible && f.fovCone.opacity * coneDistFade > 0.01;
-      const quantizedPulse = Math.round(f.fovCone.pulse * 10) / 10;
+      const coneMaxRadiusM = Math.round(Math.max(18, Math.min(260, coneDist3D * 0.58)) / 8) * 8;
+      const coneDistFade = smoothstep01(20, 65, coneDist3D);
+      const coneOp = Math.round(f.fovCone.opacity * coneDistFade * 25) / 25;
+      const coneActive = f.fovCone.visible && coneOp > 0.01;
+      const quantizedPulse = Math.round(f.fovCone.pulse * 12) / 12;
       const coneGeoKey = coneActive
-        ? `1:${f.fovCone.lat.toFixed(5)},${f.fovCone.lon.toFixed(5)},${f.fovCone.yawDeg.toFixed(1)},${quantizedPulse.toFixed(1)},${coneMaxRadiusM}`
+        ? `1:${f.fovCone.lat.toFixed(5)},${f.fovCone.lon.toFixed(5)},${f.fovCone.yawDeg.toFixed(1)},${quantizedPulse.toFixed(2)},${coneMaxRadiusM},${coneOp.toFixed(2)}`
         : '0';
 
-      if (snapCamera || lastConeGeoKeyRef.current !== coneGeoKey) {
+      if (crispLayer && (snapCamera || lastConeGeoKeyRef.current !== coneGeoKey)) {
         lastConeGeoKeyRef.current = coneGeoKey;
-        const coneSrc = map.getSource('replay-fov-cone') as maplibregl.GeoJSONSource | undefined;
-        const raySrc = map.getSource('replay-fov-ray') as maplibregl.GeoJSONSource | undefined;
-        if (coneSrc && raySrc) {
-          if (coneActive) {
-            const built = buildConeGeoJson(
-              f.fovCone.lat,
-              f.fovCone.lon,
-              f.fovCone.yawDeg,
-              f.fovCone.hfovDeg,
-              quantizedPulse,
-              coneMaxRadiusM
-            );
-            coneSrc.setData(built.cone);
-            raySrc.setData(built.ray);
-          } else {
-            coneSrc.setData({ type: 'FeatureCollection', features: [] });
-            raySrc.setData({ type: 'FeatureCollection', features: [] });
-          }
-        }
-      }
-
-      const coneOp = coneActive ? Math.round(f.fovCone.opacity * coneDistFade * 25) / 25 : 0;
-      if (snapCamera || lastConeOpacityRef.current !== coneOp) {
-        lastConeOpacityRef.current = coneOp;
-        if (map.getLayer('replay-fov-fill')) {
-          map.setPaintProperty('replay-fov-fill', 'fill-opacity', 0.3 * coneOp);
-          map.setPaintProperty('replay-fov-outline', 'line-opacity', 0.88 * coneOp);
-          map.setPaintProperty('replay-fov-ray-line', 'line-opacity', 0.82 * coneOp);
+        if (coneActive) {
+          const radiusM = Math.max(14, coneMaxRadiusM * (0.42 + 0.58 * quantizedPulse));
+          crispLayer.setCone({
+            lat: f.fovCone.lat,
+            lon: f.fovCone.lon,
+            altM: coneAltM,
+            yawDeg: f.fovCone.yawDeg,
+            hfovDeg: f.fovCone.hfovDeg,
+            radiusM,
+            fillColor: [1.0, 0.714, 0.282],
+            fillOpacity: 0.32 * coneOp,
+            outlineColor: [1.0, 0.886, 0.651],
+            outlineOpacity: 0.9 * coneOp,
+            outlineWidthPx: 2.0 * lineScale,
+            rayColor: [1, 1, 1],
+            rayOpacity: 0.84 * coneOp,
+            rayWidthPx: 2.0 * lineScale,
+            hoverM: 1.2,
+          });
+        } else {
+          crispLayer.setCone(null);
         }
       }
     },
-    [mapReady, plan.samples, plan.clusters, terrainExaggeration]
+    [mapReady, plan.samples, plan.clusters, fullGhostPoints, terrainExaggeration]
   );
 
   // Sync static frame whenever mapReady flips true so paused/scrubbed views paint immediately
