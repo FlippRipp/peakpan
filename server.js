@@ -280,6 +280,22 @@ async function handleLocalMediaFile(req, res, reqUrl) {
     return;
   }
 
+  const pipeFileStream = (streamOpts) => {
+    const stream = createReadStream(realTarget, streamOpts);
+    const cleanup = () => {
+      if (!stream.destroyed) stream.destroy();
+    };
+    res.on('close', cleanup);
+    res.on('error', cleanup);
+    stream.on('error', () => {
+      if (!res.headersSent) {
+        res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+      }
+      if (!res.writableEnded) res.end();
+    });
+    stream.pipe(res);
+  };
+
   if (rangeHeader) {
     const m = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
     if (!m) {
@@ -314,7 +330,7 @@ async function handleLocalMediaFile(req, res, reqUrl) {
       'Accept-Ranges': 'bytes',
       'Cache-Control': 'private, max-age=300',
     });
-    createReadStream(realTarget, { start, end }).pipe(res);
+    pipeFileStream({ start, end });
     return;
   }
 
@@ -324,7 +340,7 @@ async function handleLocalMediaFile(req, res, reqUrl) {
     'Accept-Ranges': 'bytes',
     'Cache-Control': 'private, max-age=300',
   });
-  createReadStream(realTarget).pipe(res);
+  pipeFileStream();
 }
 
 /**

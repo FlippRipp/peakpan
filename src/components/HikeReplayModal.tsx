@@ -1170,7 +1170,39 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeVideoId, frame.phase, isPlaying, isMuted, tryPlayVideo]);
 
-  // Main 60fps deterministic choreography loop — stops completely when paused or at finale
+  // Pre-mount upcoming video at opacity 0 during zoom-in so frame 0 buffers before fade-in begins
+  const prewarmVideoStop =
+    frame.phase === 'zoom-in' &&
+    plan.clusters[frame.activeClusterIndex]?.entryStop.viewpoint.source === 'video'
+      ? plan.clusters[frame.activeClusterIndex].entryStop
+      : null;
+  const displayedPrimaryStop = frame.media.activeStop ?? prewarmVideoStop;
+  const displayedPrimaryVideoId =
+    displayedPrimaryStop?.viewpoint.source === 'video' ? displayedPrimaryStop.viewpoint.id : null;
+
+  // Explicitly release <video> HTTP socket & Android MediaCodec decoder whenever the mounted video unmounts or switches
+  useEffect(() => {
+    const vid = videoRef.current;
+    return () => {
+      if (!vid) return;
+      try {
+        vid.pause();
+        vid.removeAttribute('src');
+        vid.load();
+      } catch {
+        // ignore cleanup error
+      }
+    };
+  }, [displayedPrimaryVideoId]);
+
+  const videoProgressRef = useRef<{ id: string | null; lastTime: number; stalledSec: number }>({
+    id: null,
+    lastTime: -1,
+    stalledSec: 0,
+  });
+
+  // Main 60fps deterministic choreography loop — stops cleanly when paused or at finale,
+  // and never dies on transient MapLibre/media errors or stalled video decoders.
   useEffect(() => {
     if (!isPlaying) return;
 
@@ -1183,105 +1215,142 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
 
       if (!isPlayingRef.current) return;
 
-      const curEval = evaluateReplayFrame(plan, replayTimeRef.current);
-      const curSeg = plan.segments.find(
-        (s) => replayTimeRef.current >= s.startSec && replayTimeRef.current < s.endSec
-      );
-      const vid = videoRef.current;
-      const isRealVideoMedia =
-        curEval.phase === 'media' &&
-        curEval.media.activeStop?.viewpoint.source === 'video' &&
-        curSeg &&
-        vid;
+      let finished = false;
+      try {
+        const curEval = evaluateReplayFrame(plan, replayTimeRef.current);
+        const curSeg = plan.segments.find(
+          (s) => replayTimeRef.current >= s.startSec && replayTimeRef.current < s.endSec
+        );
+        const vid = videoRef.current;
+        const isRealVideoMedia =
+          curEval.phase === 'media' &&
+          curEval.media.activeStop?.viewpoint.source === 'video' &&
+          curSeg &&
+          vid;
 
-      // Zero-snap photo gate: if about to fade in a photo still decoding, prioritize it immediately
-      // and hold cleanly for at most 1.8s (never deadlock playback if a photo is slow/corrupt!)
-      const nextTimeCandidate = replayTimeRef.current + dt * speedRef.current;
-      const nextEvalPreview = evaluateReplayFrame(plan, nextTimeCandidate);
-      const upcomingPhoto =
-        nextEvalPreview.phase === 'media' &&
-        nextEvalPreview.media.activeStop?.viewpoint.source === 'photo'
-          ? nextEvalPreview.media.activeStop
-          : null;
-      const photoStillDecoding =
-        upcomingPhoto !== null && !decodedPhotoRef.current[upcomingPhoto.viewpoint.id];
+        // Zero-snap photo gate: if about to fade in a photo still decoding, prioritize it immediately
+        // and hold cleanly for at most 1.8s (never deadlock playback if a photo is slow/corrupt!)
+        const nextTimeCandidate = replayTimeRef.current + dt * speedRef.current;
+        const nextEvalPreview = evaluateReplayFrame(plan, nextTimeCandidate);
+        const upcomingPhoto =
+          nextEvalPreview.phase === 'media' &&
+          nextEvalPreview.media.activeStop?.viewpoint.source === 'photo'
+            ? nextEvalPreview.media.activeStop
+            : null;
+        const photoStillDecoding =
+          upcomingPhoto !== null && !decodedPhotoRef.current[upcomingPhoto.viewpoint.id];
 
-      if (photoStillDecoding && upcomingPhoto) {
-        enqueuePhotoDecode(upcomingPhoto, true);
-        if (photoGateWaitRef.current.id !== upcomingPhoto.viewpoint.id) {
-          photoGateWaitRef.current = { id: upcomingPhoto.viewpoint.id, sec: 0 };
+        if (photoStillDecoding && upcomingPhoto) {
+          enqueuePhotoDecode(upcomingPhoto, true);
+          if (photoGateWaitRef.current.id !== upcomingPhoto.viewpoint.id) {
+            photoGateWaitRef.current = { id: upcomingPhoto.viewpoint.id, sec: 0 };
+          }
+          photoGateWaitRef.current.sec += dt;
+          if (photoGateWaitRef.current.sec < 1.8) {
+            const holdFrame = evaluateReplayFrame(plan, replayTimeRef.current);
+            syncMapToFrame(holdFrame, dt, false);
+            return;
+          }
+          // Timed out waiting for predecode -> fall back to direct src immediately and continue!
+          if (upcomingPhoto.viewpoint.imageUrl) {
+            decodedPhotoRef.current = {
+              ...decodedPhotoRef.current,
+              [upcomingPhoto.viewpoint.id]: upcomingPhoto.viewpoint.imageUrl,
+            };
+          }
+        } else if (!upcomingPhoto) {
+          photoGateWaitRef.current = { id: null, sec: 0 };
         }
-        photoGateWaitRef.current.sec += dt;
-        if (photoGateWaitRef.current.sec < 1.8) {
-          const holdFrame = evaluateReplayFrame(plan, replayTimeRef.current);
-          syncMapToFrame(holdFrame, dt, false);
-          rafId = window.requestAnimationFrame(tick);
+
+        if (isRealVideoMedia && vid && curSeg) {
+          const vidId = curEval.media.activeStop?.viewpoint.id ?? null;
+          const nearRealEof =
+            Number.isFinite(vid.duration) &&
+            vid.duration > 0.2 &&
+            vid.currentTime >= vid.duration - 0.06;
+
+          if (vid.ended || vid.error || nearRealEof) {
+            videoGateWaitRef.current = { id: null, sec: 0 };
+            videoProgressRef.current = { id: null, lastTime: -1, stalledSec: 0 };
+            replayTimeRef.current = curSeg.endSec + 0.001;
+          } else {
+            // Self-healing play kick in case video mounted or finished buffering after segment start
+            if (vid.paused && !playPendingRef.current) {
+              tryPlayVideo(vid);
+            }
+            if (!vid.paused && vid.readyState >= 2) {
+              videoGateWaitRef.current = { id: null, sec: 0 };
+              const vpState = videoProgressRef.current;
+              if (vpState.id !== vidId) {
+                videoProgressRef.current = {
+                  id: vidId,
+                  lastTime: vid.currentTime,
+                  stalledSec: 0,
+                };
+              } else if (Math.abs(vid.currentTime - vpState.lastTime) > 0.005) {
+                vpState.lastTime = vid.currentTime;
+                vpState.stalledSec = 0;
+              } else {
+                vpState.stalledSec += dt;
+              }
+
+              if (videoProgressRef.current.stalledSec >= 2.2) {
+                // Video decoder stalled (even with readyState >= 2) -> advance timeline smoothly
+                replayTimeRef.current += dt * speedRef.current;
+              } else {
+                const targetT = curSeg.startSec + vid.currentTime;
+                replayTimeRef.current = Math.min(
+                  curSeg.endSec - 0.01,
+                  Math.max(replayTimeRef.current, targetT)
+                );
+              }
+            } else if (vid.readyState < 2) {
+              if (videoGateWaitRef.current.id !== vidId) {
+                videoGateWaitRef.current = { id: vidId, sec: 0 };
+              }
+              videoGateWaitRef.current.sec += dt;
+              if (videoGateWaitRef.current.sec < 4.0) {
+                // Hold cleanly while initial video frame decodes so it fades in from frame 0
+                replayTimeRef.current = Math.max(replayTimeRef.current, curSeg.startSec + 0.001);
+              } else {
+                // Bounded fallback so an unreadable/stalled video never freezes Replay
+                replayTimeRef.current += dt * speedRef.current;
+              }
+            } else {
+              replayTimeRef.current += dt * speedRef.current * 0.25;
+            }
+          }
+        } else {
+          videoGateWaitRef.current = { id: null, sec: 0 };
+          videoProgressRef.current = { id: null, lastTime: -1, stalledSec: 0 };
+          replayTimeRef.current += dt * speedRef.current;
+        }
+
+        if (replayTimeRef.current >= plan.totalDurationSec) {
+          replayTimeRef.current = plan.totalDurationSec;
+          isPlayingRef.current = false;
+          finished = true;
+          const endFrame = evaluateReplayFrame(plan, replayTimeRef.current);
+          syncMapToFrame(endFrame, dt, true);
+          setFrame(endFrame);
+          setIsPlaying(false);
           return;
         }
-        // Timed out waiting for predecode -> fall back to direct src immediately and continue!
-        if (upcomingPhoto.viewpoint.imageUrl) {
-          decodedPhotoRef.current = {
-            ...decodedPhotoRef.current,
-            [upcomingPhoto.viewpoint.id]: upcomingPhoto.viewpoint.imageUrl,
-          };
+
+        const nextFrame = evaluateReplayFrame(plan, replayTimeRef.current);
+        syncMapToFrame(nextFrame, dt, false);
+        setFrame(nextFrame);
+      } catch {
+        // Never allow a transient MapLibre or media error to permanently kill the rAF playback loop
+        replayTimeRef.current = Math.min(
+          plan.totalDurationSec,
+          replayTimeRef.current + dt * speedRef.current
+        );
+      } finally {
+        if (!finished && isPlayingRef.current) {
+          rafId = window.requestAnimationFrame(tick);
         }
-      } else if (!upcomingPhoto) {
-        photoGateWaitRef.current = { id: null, sec: 0 };
       }
-
-      if (isRealVideoMedia && vid && curSeg) {
-        const vidId = curEval.media.activeStop?.viewpoint.id ?? null;
-        if (vid.ended || vid.error) {
-          videoGateWaitRef.current = { id: null, sec: 0 };
-          replayTimeRef.current = curSeg.endSec + 0.001;
-        } else {
-          // Self-healing play kick in case video mounted or finished buffering after segment start
-          if (vid.paused && !playPendingRef.current) {
-            tryPlayVideo(vid);
-          }
-          if (!vid.paused && vid.readyState >= 2) {
-            videoGateWaitRef.current = { id: null, sec: 0 };
-            const targetT = curSeg.startSec + vid.currentTime;
-            replayTimeRef.current = Math.min(
-              curSeg.endSec - 0.01,
-              Math.max(replayTimeRef.current, targetT)
-            );
-          } else if (vid.readyState < 2) {
-            if (videoGateWaitRef.current.id !== vidId) {
-              videoGateWaitRef.current = { id: vidId, sec: 0 };
-            }
-            videoGateWaitRef.current.sec += dt;
-            if (videoGateWaitRef.current.sec < 4.0) {
-              // Hold cleanly while initial video frame decodes so it fades in from frame 0
-              replayTimeRef.current = Math.max(replayTimeRef.current, curSeg.startSec + 0.001);
-            } else {
-              // Bounded fallback so an unreadable/stalled video never freezes Replay
-              replayTimeRef.current += dt * speedRef.current;
-            }
-          } else {
-            replayTimeRef.current += dt * speedRef.current * 0.25;
-          }
-        }
-      } else {
-        videoGateWaitRef.current = { id: null, sec: 0 };
-        replayTimeRef.current += dt * speedRef.current;
-      }
-
-      if (replayTimeRef.current >= plan.totalDurationSec) {
-        replayTimeRef.current = plan.totalDurationSec;
-        isPlayingRef.current = false;
-        const endFrame = evaluateReplayFrame(plan, replayTimeRef.current);
-        syncMapToFrame(endFrame, dt, true);
-        setFrame(endFrame);
-        setIsPlaying(false);
-        return;
-      }
-
-      const nextFrame = evaluateReplayFrame(plan, replayTimeRef.current);
-      syncMapToFrame(nextFrame, dt, false);
-      setFrame(nextFrame);
-
-      rafId = window.requestAnimationFrame(tick);
     };
 
     rafId = window.requestAnimationFrame(tick);
@@ -1294,6 +1363,7 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
       replayTimeRef.current = clamped;
       photoGateWaitRef.current = { id: null, sec: 0 };
       videoGateWaitRef.current = { id: null, sec: 0 };
+      videoProgressRef.current = { id: null, lastTime: -1, stalledSec: 0 };
       playPendingRef.current = false;
       const next = evaluateReplayFrame(plan, clamped);
       prewarmAroundCluster(next.activeClusterIndex);
@@ -1426,14 +1496,6 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
     );
   };
 
-  // Pre-mount upcoming video at opacity 0 during zoom-in so frame 0 buffers before fade-in begins
-  const prewarmVideoStop =
-    frame.phase === 'zoom-in' &&
-    plan.clusters[frame.activeClusterIndex]?.entryStop.viewpoint.source === 'video'
-      ? plan.clusters[frame.activeClusterIndex].entryStop
-      : null;
-
-  const displayedPrimaryStop = frame.media.activeStop ?? prewarmVideoStop;
   const displayedLayerOpacity = frame.media.activeStop ? frame.media.opacity : 0;
 
   const clockLabel = formatClockTime(frame.hud.clockTimeMs);
