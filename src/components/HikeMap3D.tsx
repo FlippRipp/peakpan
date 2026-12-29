@@ -228,7 +228,7 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
         source: 'trail-network',
         paint: {
           'line-color': 'rgba(12, 16, 22, 0.55)',
-          'line-width': 3,
+          'line-width': ['interpolate', ['linear'], ['zoom'], 11, 2.2, 15, 2.8, 18, 1.4],
         },
       });
       map.addLayer({
@@ -237,12 +237,12 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
         source: 'trail-network',
         paint: {
           'line-color': 'rgba(246, 232, 198, 0.72)',
-          'line-width': 1.5,
+          'line-width': ['interpolate', ['linear'], ['zoom'], 11, 1.2, 15, 1.5, 18, 0.75],
           'line-dasharray': [3, 2.5],
         },
       });
 
-      // Reconstructed walked route (glow + dark casing + vivid sunlit terracotta core)
+      // Reconstructed walked route (distance/zoom-scaled glow + casing + core)
       map.addSource('hike-route', {
         type: 'geojson',
         data: { type: 'FeatureCollection', features: [] },
@@ -254,8 +254,8 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
         layout: { 'line-join': 'round', 'line-cap': 'round' },
         paint: {
           'line-color': 'rgba(235, 118, 56, 0.48)',
-          'line-width': 12,
-          'line-blur': 4,
+          'line-width': ['interpolate', ['linear'], ['zoom'], 11, 9, 14.5, 10, 17, 5, 19, 2.2],
+          'line-blur': ['interpolate', ['linear'], ['zoom'], 11, 4, 16, 3, 19, 1.2],
         },
       });
       map.addLayer({
@@ -265,7 +265,7 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
         layout: { 'line-join': 'round', 'line-cap': 'round' },
         paint: {
           'line-color': '#1a120d',
-          'line-width': 5.6,
+          'line-width': ['interpolate', ['linear'], ['zoom'], 11, 4.6, 14.5, 5.2, 17, 3.0, 19, 1.5],
         },
       });
       map.addLayer({
@@ -275,7 +275,7 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
         layout: { 'line-join': 'round', 'line-cap': 'round' },
         paint: {
           'line-color': '#ff8c4a',
-          'line-width': 3.6,
+          'line-width': ['interpolate', ['linear'], ['zoom'], 11, 3.0, 14.5, 3.4, 17, 2.0, 19, 1.0],
         },
       });
 
@@ -299,7 +299,7 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
         source: 'camera-fov',
         paint: {
           'line-color': '#6ef0d2',
-          'line-width': 1.8,
+          'line-width': ['interpolate', ['linear'], ['zoom'], 11, 1.6, 15, 1.8, 18, 0.9],
         },
       });
 
@@ -313,9 +313,9 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
         type: 'circle',
         source: 'hover-dot',
         paint: {
-          'circle-radius': 7,
+          'circle-radius': ['interpolate', ['linear'], ['zoom'], 11, 5.5, 15, 6.2, 17.5, 3.6, 19, 2.0],
           'circle-color': '#5ce8c6',
-          'circle-stroke-width': 2.2,
+          'circle-stroke-width': ['interpolate', ['linear'], ['zoom'], 11, 1.8, 16, 2.0, 19, 0.9],
           'circle-stroke-color': '#10151c',
         },
       });
@@ -330,9 +330,9 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
         type: 'circle',
         source: 'summit-peaks',
         paint: {
-          'circle-radius': 3.5,
+          'circle-radius': ['interpolate', ['linear'], ['zoom'], 11, 3.2, 15, 3.5, 18, 1.8],
           'circle-color': '#f5ebd8',
-          'circle-stroke-width': 1.4,
+          'circle-stroke-width': ['interpolate', ['linear'], ['zoom'], 11, 1.2, 16, 1.4, 18, 0.7],
           'circle-stroke-color': '#121720',
         },
       });

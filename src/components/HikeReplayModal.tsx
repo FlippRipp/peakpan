@@ -1046,6 +1046,13 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
 
       const bgKey = `${cam.eyeLat.toFixed(5)},${cam.eyeLon.toFixed(5)},${cam.eyeAltM.toFixed(1)},${cam.bearing.toFixed(1)},${cam.pitch.toFixed(1)},${f.fovCone.isExitCone ? '1' : '0'}`;
 
+      let groundSurfaceM = cam.groundAltM * terrainExaggeration;
+      let safeEyeAltM = lerp(
+        Math.max(groundSurfaceM + 55, cam.eyeAltM * terrainExaggeration),
+        groundSurfaceM + 5.0,
+        cam.firstPersonWeight
+      );
+
       if (!mediaFullyOpaque || snapCamera || lastAppliedBgKeyRef.current !== bgKey) {
         lastAppliedBgKeyRef.current = bgKey;
         try {
@@ -1077,14 +1084,14 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
             }
           }
 
-          const groundSurfaceM =
+          groundSurfaceM =
             queriedGround !== null ? queriedGround : cam.groundAltM * terrainExaggeration;
 
           // First-person stop lock sits right at hiker eye height (~5m above rendered DEM surface)
           // while aerial chase/overview keeps >= 55m clearance above ridges under the camera.
           const firstPersonAltM = groundSurfaceM + 5.0;
           const aerialAltM = Math.max(groundSurfaceM + 55, cam.eyeAltM * terrainExaggeration);
-          const safeEyeAltM = lerp(aerialAltM, firstPersonAltM, cam.firstPersonWeight);
+          safeEyeAltM = lerp(aerialAltM, firstPersonAltM, cam.firstPersonWeight);
 
           const camOpts = map.calculateCameraOptionsFromCameraLngLatAltRotation(
             [cam.eyeLon, cam.eyeLat],
@@ -1110,40 +1117,78 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
 
       if (!mapReady) return;
 
-      // Quantize icon scale & trail fade to 0.05 steps (~20 paint updates per dive instead of 180)
-      const rawScale = Math.max(0, 1 - Math.min(1, cam.firstPersonWeight * 1.55));
-      const iconScale = Math.round(rawScale * rawScale * 20) / 20;
-      const trailFade = Math.round(Math.max(0, 1 - Math.min(1, cam.firstPersonWeight * 1.25)) * 20) / 20;
+      // True 3D physical distance scaling for ALL terrain-draped UI elements (stop dots, beacon,
+      // trail lines, glow, and FOV outline) so nothing EVER magnifies or looks oversized when close,
+      // even between nearby stops where the camera stays low!
+      const cosLat = Math.max(0.2, Math.cos((cam.eyeLat * Math.PI) / 180));
+      const approxHorizM = (lat: number, lon: number) =>
+        Math.hypot((lat - cam.eyeLat) * 111320, (lon - cam.eyeLon) * 111320 * cosLat);
 
-      if (snapCamera || lastIconScaleRef.current !== iconScale) {
-        lastIconScaleRef.current = iconScale;
+      const camHeightM = Math.max(0, safeEyeAltM - groundSurfaceM);
+      const beaconHorizM = approxHorizM(f.beacon.lat, f.beacon.lon);
+      const beaconSlantM = Math.hypot(beaconHorizM, camHeightM);
+
+      let nearestStopSlantM = beaconSlantM;
+      for (const c of plan.clusters) {
+        const dStop = Math.hypot(approxHorizM(c.lat, c.lon), camHeightM);
+        if (dStop < nearestStopSlantM) nearestStopSlantM = dStop;
+      }
+
+      // Reference aerial chase: camHeightM ~135m, slant ~270m -> scale 1.0
+      // Shrinks continuously with actual 3D distance so draped tile texels never blow up on close approach!
+      const heightFactor = Math.max(0, Math.min(1, (camHeightM - 16) / 120));
+      const trailSlantFactor = Math.max(0, Math.min(1, (beaconSlantM - 28) / 225));
+      const stopSlantFactor = Math.max(0, Math.min(1, (nearestStopSlantM - 28) / 225));
+
+      const rawTrailScale = Math.min(heightFactor, trailSlantFactor);
+      const rawStopScale = Math.min(heightFactor, stopSlantFactor);
+
+      // Quantize to 0.04 steps so paint updates stay silky and lightweight
+      const trailScale = Math.round(rawTrailScale * rawTrailScale * 25) / 25;
+      const stopScale = Math.round(rawStopScale * rawStopScale * 25) / 25;
+      const trailFade = Math.round(Math.max(0, Math.min(1, (camHeightM - 22) / 48)) * 25) / 25;
+      const stopFade = Math.round(Math.max(0, Math.min(1, (nearestStopSlantM - 34) / 68)) * 25) / 25;
+      const scaleKey = stopScale * 10000 + trailScale * 100 + stopFade * 10 + trailFade;
+
+      if (snapCamera || lastIconScaleRef.current !== scaleKey) {
+        lastIconScaleRef.current = scaleKey;
         if (map.getLayer('replay-stop-dots')) {
-          map.setPaintProperty('replay-stop-dots', 'circle-radius', 4.2 * iconScale);
-          map.setPaintProperty('replay-stop-dots', 'circle-stroke-width', 2 * iconScale);
-          map.setPaintProperty('replay-stop-dots', 'circle-opacity', 0.85 * iconScale);
-          map.setPaintProperty('replay-stop-dots', 'circle-stroke-opacity', 0.85 * iconScale);
+          map.setPaintProperty('replay-stop-dots', 'circle-radius', 3.8 * stopScale);
+          map.setPaintProperty('replay-stop-dots', 'circle-stroke-width', 1.6 * stopScale);
+          map.setPaintProperty('replay-stop-dots', 'circle-opacity', 0.85 * stopFade);
+          map.setPaintProperty('replay-stop-dots', 'circle-stroke-opacity', 0.85 * stopFade);
         }
         if (map.getLayer('replay-beacon-halo')) {
-          map.setPaintProperty('replay-beacon-halo', 'circle-radius', 13 * iconScale);
-          map.setPaintProperty('replay-beacon-halo', 'circle-opacity', 0.62 * iconScale);
+          map.setPaintProperty('replay-beacon-halo', 'circle-radius', 10.5 * trailScale);
+          map.setPaintProperty('replay-beacon-halo', 'circle-opacity', 0.52 * trailFade);
         }
         if (map.getLayer('replay-beacon-core')) {
-          map.setPaintProperty('replay-beacon-core', 'circle-radius', 6.2 * iconScale);
-          map.setPaintProperty('replay-beacon-core', 'circle-stroke-width', 3 * iconScale);
-          map.setPaintProperty('replay-beacon-core', 'circle-opacity', iconScale);
-          map.setPaintProperty('replay-beacon-core', 'circle-stroke-opacity', iconScale);
+          map.setPaintProperty('replay-beacon-core', 'circle-radius', 5.2 * trailScale);
+          map.setPaintProperty('replay-beacon-core', 'circle-stroke-width', 2.2 * trailScale);
+          map.setPaintProperty('replay-beacon-core', 'circle-opacity', trailFade);
+          map.setPaintProperty('replay-beacon-core', 'circle-stroke-opacity', trailFade);
         }
         if (map.getLayer('replay-traveled-glow')) {
-          map.setPaintProperty('replay-traveled-glow', 'line-opacity', 0.56 * trailFade);
+          map.setPaintProperty('replay-traveled-glow', 'line-width', Math.max(0.5, 9.5 * trailScale));
+          map.setPaintProperty('replay-traveled-glow', 'line-blur', Math.max(0.5, 4.5 * trailScale));
+          map.setPaintProperty('replay-traveled-glow', 'line-opacity', 0.52 * trailFade);
         }
         if (map.getLayer('replay-traveled-casing')) {
+          map.setPaintProperty('replay-traveled-casing', 'line-width', Math.max(0.5, 5.4 * trailScale));
           map.setPaintProperty('replay-traveled-casing', 'line-opacity', 0.72 * trailFade);
         }
         if (map.getLayer('replay-traveled-core')) {
-          map.setPaintProperty('replay-traveled-core', 'line-opacity', 0.98 * trailFade);
+          map.setPaintProperty('replay-traveled-core', 'line-width', Math.max(0.4, 3.4 * trailScale));
+          map.setPaintProperty('replay-traveled-core', 'line-opacity', 0.96 * trailFade);
         }
         if (map.getLayer('replay-ghost-line')) {
-          map.setPaintProperty('replay-ghost-line', 'line-opacity', trailFade);
+          map.setPaintProperty('replay-ghost-line', 'line-width', Math.max(0.4, 2.2 * trailScale));
+          map.setPaintProperty('replay-ghost-line', 'line-opacity', 0.85 * trailFade);
+        }
+        if (map.getLayer('replay-fov-outline')) {
+          const fovWidth = Math.max(0.6, 2.0 * Math.max(0.3, stopScale));
+          map.setPaintProperty('replay-fov-outline', 'line-width', fovWidth);
+          map.setPaintProperty('replay-fov-ray-line', 'line-width', fovWidth * 1.05);
         }
       }
 
@@ -1243,7 +1288,7 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
         }
       }
     },
-    [mapReady, plan.samples, terrainExaggeration]
+    [mapReady, plan.samples, plan.clusters, terrainExaggeration]
   );
 
   // Sync static frame whenever mapReady flips true so paused/scrubbed views paint immediately
