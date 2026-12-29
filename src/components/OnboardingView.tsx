@@ -1,7 +1,9 @@
 import React, { useRef, useState } from 'react';
 import { Compass, FolderOpen, Map as MapIcon, Mountain, Route, Upload } from 'lucide-react';
 import type { LocalMediaIndex, LocalMediaItem } from '../engine/localMedia';
+import type { SavedHikeSummary } from '../engine/savedHikes';
 import { LocalCameraPicker } from './LocalCameraPicker';
+import { SavedHikesCard } from './SavedHikesCard';
 
 export interface ImportProgress {
   fraction: number; // 0..1
@@ -15,6 +17,9 @@ interface OnboardingViewProps {
   statusMessage: string | null;
   localMedia: LocalMediaIndex | null;
   loadingLocalMedia: boolean;
+  savedHikes: SavedHikeSummary[];
+  onLoadSavedHike: (id: string) => void;
+  onDeleteSavedHike: (id: string) => void;
   onRefreshLocalMedia: () => void;
   onImportLocalItems: (items: LocalMediaItem[]) => void;
   onImportFiles: (files: FileList | File[]) => void;
@@ -28,6 +33,9 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
   statusMessage,
   localMedia,
   loadingLocalMedia,
+  savedHikes,
+  onLoadSavedHike,
+  onDeleteSavedHike,
   onRefreshLocalMedia,
   onImportLocalItems,
   onImportFiles,
@@ -96,6 +104,13 @@ export const OnboardingView: React.FC<OnboardingViewProps> = ({
             </div>
           </div>
         )}
+
+        {/* Saved Hikes for instant 1-tap reload */}
+        <SavedHikesCard
+          hikes={savedHikes}
+          onLoadHike={onLoadSavedHike}
+          onDeleteHike={onDeleteSavedHike}
+        />
 
         {/* Direct Phone Camera loader when running locally in Termux (bypasses Android Photo Picker GPS stripping!) */}
         <LocalCameraPicker

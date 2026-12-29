@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  BookmarkCheck,
   Columns2,
   Compass,
   Eye,
@@ -14,6 +15,7 @@ import {
   Pause,
   Play,
   Route,
+  Save,
   Sliders,
   Sparkles,
   Upload,
@@ -65,6 +67,17 @@ import {
   type LocalMediaIndex,
   type LocalMediaItem,
 } from './engine/localMedia';
+import { repairBrokenGpsStops, snapInferredStopsToTrails } from './engine/gpsSanitizer';
+import {
+  buildSavedHikeRecord,
+  createSavedHikeId,
+  deleteSavedHikeRecord,
+  listSavedHikes,
+  loadSavedHikeRecord,
+  saveHikeRecord,
+  suggestHikeName,
+  type SavedHikeSummary,
+} from './engine/savedHikes';
 import { trackVideoPanMotion } from './engine/motionTracker';
 import {
   extractSkylineWithWeights,
@@ -235,6 +248,13 @@ export default function App() {
   const [gpsWarning, setGpsWarning] = useState<string | null>(null);
   const [localMedia, setLocalMedia] = useState<LocalMediaIndex | null>(null);
   const [loadingLocalMedia, setLoadingLocalMedia] = useState<boolean>(false);
+  const [savedHikes, setSavedHikes] = useState<SavedHikeSummary[]>([]);
+  const [activeSavedHikeId, setActiveSavedHikeId] = useState<string | null>(null);
+  const [activeSavedHikeName, setActiveSavedHikeName] = useState<string>('');
+  const [saveModalOpen, setSaveModalOpen] = useState<boolean>(false);
+  const [saveDraftName, setSaveDraftName] = useState<string>('');
+  const [savingHike, setSavingHike] = useState<boolean>(false);
+  const [justSaved, setJustSaved] = useState<boolean>(false);
 
   const handleRefreshLocalMedia = useCallback(async () => {
     setLoadingLocalMedia(true);
@@ -250,6 +270,9 @@ export default function App() {
     let cancelled = false;
     fetchLocalMediaIndex().then((idx) => {
       if (!cancelled) setLocalMedia(idx);
+    });
+    listSavedHikes().then((list) => {
+      if (!cancelled) setSavedHikes(list);
     });
     return () => {
       cancelled = true;
@@ -303,7 +326,12 @@ export default function App() {
     if (placedViewpoints.length < 2) return;
     let cancelled = false;
     fetchOsmTrailGraph(placedViewpoints).then((graph) => {
-      if (!cancelled) setTrailGraph(graph);
+      if (cancelled) return;
+      setTrailGraph(graph);
+      // Refine any GPS-inferred stops directly onto the reconstructed curving OSM walking trail
+      if (graph.edges.length > 0) {
+        setViewpoints((prev) => snapInferredStopsToTrails(prev, graph, demField));
+      }
     });
     return () => {
       cancelled = true;
@@ -460,6 +488,8 @@ export default function App() {
     setCurrentTime(4.8);
     setIsPlaying(true);
     setWorkspaceView(window.innerWidth >= 980 ? 'split' : 'route');
+    setActiveSavedHikeId(null);
+    setActiveSavedHikeName('');
     setGpsWarning(null);
     setStatusMessage(null);
   }, []);
@@ -474,6 +504,9 @@ export default function App() {
     videoSkylinesRef.current.clear();
     setViewpoints([]);
     setActiveId('');
+    setActiveSavedHikeId(null);
+    setActiveSavedHikeName('');
+    setSaveModalOpen(false);
     setDrawerOpen(false);
     setInteractionMode('view');
     setLastSkylineResult(null);
@@ -836,24 +869,27 @@ export default function App() {
           }
         }
 
-        // Sort chronologically & anchor any GPS-less stops to nearest geotagged stop before processing
-        const orderedAdded = anchorAndSortViewpoints(added);
+        // Sort chronologically & auto-repair broken / stale GPS jumps + infer missing GPS from neighbors
+        const {
+          viewpoints: repairedAdded,
+          repairedIds,
+          inferredUnplacedIds,
+        } = repairBrokenGpsStops(anchorAndSortViewpoints(added));
 
         // Process all videos & photos upfront so clicking any stop later is instant!
-        const processed = await preprocessViewpointsBatch(orderedAdded);
-        const userGeotagged = processed.filter(
-          (v) => v.gpsSource === 'mp4-metadata' || v.gpsSource === 'exif-metadata'
-        );
+        const processed = await preprocessViewpointsBatch(repairedAdded);
+        const placedStops = processed.filter((v) => v.gpsSource !== 'unplaced');
 
         setViewpoints((prev) => {
           const onlyDemos = prev.length > 0 && prev.every((v) => v.source === 'demo');
-          if (prev.length === 0 || (onlyDemos && userGeotagged.length >= 1)) {
-            return anchorAndSortViewpoints(processed);
-          }
-          return anchorAndSortViewpoints([...prev, ...processed]);
+          const merged =
+            prev.length === 0 || (onlyDemos && placedStops.length >= 1)
+              ? processed
+              : [...prev, ...processed];
+          return repairBrokenGpsStops(anchorAndSortViewpoints(merged)).viewpoints;
         });
 
-        const firstStop = userGeotagged[0] ?? processed[0];
+        const firstStop = placedStops[0] ?? processed[0];
         setActiveId(firstStop.id);
         setCurrentTime(0);
         setIsPlaying(false);
@@ -861,18 +897,25 @@ export default function App() {
         setWorkspaceView(window.innerWidth >= 980 ? 'split' : 'route');
         setDrawerOpen(false);
 
-        const missingGpsCount = processed.length - userGeotagged.length;
-        if (missingGpsCount > 0) {
+        const stillUnplacedCount = processed.filter((v) => v.gpsSource === 'unplaced').length;
+        const totalInferred = repairedIds.length + inferredUnplacedIds.length;
+        if (stillUnplacedCount > 0) {
           setGpsWarning(
-            `${missingGpsCount} of ${processed.length} file${processed.length > 1 ? 's' : ''} arrived without GPS (Android's gallery picker strips location & compass). Use Phone Camera (Termux) or "Browse raw files" to keep GPS intact.`
+            `${stillUnplacedCount} of ${processed.length} file${processed.length > 1 ? 's' : ''} arrived without GPS (Android's gallery picker strips location & compass). Use Phone Camera (Termux) or "Browse raw files" to keep GPS intact.`
+          );
+        } else if (repairedIds.length > 0) {
+          setGpsWarning(
+            `Detected and repaired ${repairedIds.length} broken GPS stamp${repairedIds.length === 1 ? '' : 's'} by inferring location from nearby stops.`
           );
         } else {
           setGpsWarning(null);
         }
 
         setStatusMessage(
-          userGeotagged.length > 0
-            ? `Ready: ${processed.length} stop${processed.length > 1 ? 's' : ''} (${userGeotagged.length} geotagged, pre-tracked & aligned).`
+          placedStops.length > 0
+            ? `Ready: ${processed.length} stop${processed.length > 1 ? 's' : ''}${
+                totalInferred > 0 ? ` (${totalInferred} GPS inferred)` : ''
+              }, pre-tracked & aligned.`
             : `Imported ${processed.length} file${processed.length > 1 ? 's' : ''} without embedded GPS. Tap Align → Peaks to set coordinates.`
         );
       } finally {
@@ -1031,24 +1074,27 @@ export default function App() {
           }
         }
 
-        // Sort chronologically & anchor any GPS-less stops before processing
-        const orderedAdded = anchorAndSortViewpoints(added);
+        // Sort chronologically & auto-repair broken / stale GPS jumps + infer missing GPS from neighbors
+        const {
+          viewpoints: repairedAdded,
+          repairedIds,
+          inferredUnplacedIds,
+        } = repairBrokenGpsStops(anchorAndSortViewpoints(added), elevFieldCache);
 
         // Process all videos & photos upfront with progress bar so playback/switching is instant!
-        const processed = await preprocessViewpointsBatch(orderedAdded);
-        const userGeotagged = processed.filter(
-          (v) => v.gpsSource === 'mp4-metadata' || v.gpsSource === 'exif-metadata'
-        );
+        const processed = await preprocessViewpointsBatch(repairedAdded);
+        const placedStops = processed.filter((v) => v.gpsSource !== 'unplaced');
 
         setViewpoints((prev) => {
           const onlyDemos = prev.length > 0 && prev.every((v) => v.source === 'demo');
-          if (prev.length === 0 || (onlyDemos && userGeotagged.length >= 1)) {
-            return anchorAndSortViewpoints(processed);
-          }
-          return anchorAndSortViewpoints([...prev, ...processed]);
+          const merged =
+            prev.length === 0 || (onlyDemos && placedStops.length >= 1)
+              ? processed
+              : [...prev, ...processed];
+          return repairBrokenGpsStops(anchorAndSortViewpoints(merged), elevFieldCache).viewpoints;
         });
 
-        const firstStop = userGeotagged[0] ?? processed[0];
+        const firstStop = placedStops[0] ?? processed[0];
         setActiveId(firstStop.id);
         setCurrentTime(0);
         setIsPlaying(false);
@@ -1056,18 +1102,27 @@ export default function App() {
         setWorkspaceView(window.innerWidth >= 980 ? 'split' : 'route');
         setDrawerOpen(false);
 
-        const missingGpsCount = processed.length - userGeotagged.length;
-        if (missingGpsCount > 0) {
+        const stillUnplacedCount = processed.filter((v) => v.gpsSource === 'unplaced').length;
+        const totalInferred = repairedIds.length + inferredUnplacedIds.length;
+        if (stillUnplacedCount > 0) {
           setGpsWarning(
-            `${missingGpsCount} of ${processed.length} camera file${processed.length > 1 ? 's' : ''} had no GPS saved on disk (check "Save location" in Pixel Camera settings).`
+            `${stillUnplacedCount} of ${processed.length} camera file${processed.length > 1 ? 's' : ''} had no GPS saved on disk (check "Save location" in Pixel Camera settings).`
+          );
+        } else if (repairedIds.length > 0 || inferredUnplacedIds.length > 0) {
+          setGpsWarning(
+            `Auto-inferred GPS for ${totalInferred} stop${totalInferred === 1 ? '' : 's'} (${
+              repairedIds.length > 0 ? `${repairedIds.length} broken GPS outlier${repairedIds.length === 1 ? '' : 's'} repaired` : 'missing GPS interpolated from nearby shots'
+            }).`
           );
         } else {
           setGpsWarning(null);
         }
 
         setStatusMessage(
-          userGeotagged.length > 0
-            ? `Ready: ${processed.length} camera stop${processed.length > 1 ? 's' : ''} (${userGeotagged.length} geotagged, pre-tracked & aligned).`
+          placedStops.length > 0
+            ? `Ready: ${processed.length} camera stop${processed.length > 1 ? 's' : ''}${
+                totalInferred > 0 ? ` (${totalInferred} GPS inferred)` : ''
+              }, pre-tracked & aligned.`
             : `Loaded ${processed.length} file${processed.length > 1 ? 's' : ''} with no embedded GPS on disk.`
         );
       } finally {
@@ -1456,9 +1511,89 @@ export default function App() {
     [activeId]
   );
 
+  const handleOpenSaveModal = useCallback(() => {
+    if (viewpoints.length === 0) return;
+    setSaveDraftName(activeSavedHikeName || suggestHikeName(viewpoints));
+    setSaveModalOpen(true);
+  }, [viewpoints, activeSavedHikeName]);
+
+  const handleConfirmSaveHike = useCallback(
+    async (asNewCopy = false) => {
+      if (viewpoints.length === 0 || savingHike) return;
+      setSavingHike(true);
+      try {
+        const id = !asNewCopy && activeSavedHikeId ? activeSavedHikeId : createSavedHikeId();
+        const record = buildSavedHikeRecord(id, saveDraftName, viewpoints, hikeRoute);
+        const { saved, storage } = await saveHikeRecord(record);
+        setActiveSavedHikeId(saved.id);
+        setActiveSavedHikeName(saved.name);
+        setSavedHikes((prev) => [saved, ...prev.filter((h) => h.id !== saved.id)]);
+        setSaveModalOpen(false);
+        setJustSaved(true);
+        window.setTimeout(() => setJustSaved(false), 2200);
+        setStatusMessage(
+          `Saved "${saved.name}" (${saved.stopCount} stops · ${storage === 'disk' ? 'local disk' : 'browser'})`
+        );
+      } finally {
+        setSavingHike(false);
+      }
+    },
+    [viewpoints, savingHike, activeSavedHikeId, saveDraftName, hikeRoute]
+  );
+
+  const handleLoadSavedHike = useCallback(async (id: string) => {
+    const rec = await loadSavedHikeRecord(id);
+    if (!rec || rec.viewpoints.length === 0) {
+      setStatusMessage('Could not load that saved hike.');
+      return;
+    }
+
+    autoTrackedIdsRef.current.clear();
+    autoAlignedIdsRef.current.clear();
+    videoSkylinesRef.current.clear();
+
+    const restored = anchorAndSortViewpoints(
+      rec.viewpoints.map((vp) => {
+        // Prevent redundant re-tracking & re-aligning when reloading a calibrated hike
+        if (vp.motionTracked) autoTrackedIdsRef.current.add(vp.id);
+        if (vp.calibration?.calibratedBy && vp.calibration.calibratedBy !== 'default') {
+          autoAlignedIdsRef.current.add(vp.id);
+        }
+        const hasPlayableMedia = Boolean(vp.videoUrl || vp.imageUrl);
+        return {
+          ...vp,
+          source: vp.source === 'demo' ? 'demo' : hasPlayableMedia ? vp.source : 'demo',
+        };
+      })
+    );
+
+    setViewpoints(restored);
+    setActiveId(restored[0].id);
+    setActiveSavedHikeId(rec.id);
+    setActiveSavedHikeName(rec.name);
+    setCurrentTime(0);
+    setIsPlaying(false);
+    setDrawerOpen(false);
+    setGpsWarning(null);
+    setWorkspaceView(window.innerWidth >= 980 ? 'split' : 'route');
+    setStatusMessage(`Opened "${rec.name}" (${restored.length} stops).`);
+  }, []);
+
+  const handleDeleteSavedHike = useCallback(
+    async (id: string) => {
+      await deleteSavedHikeRecord(id);
+      setSavedHikes((prev) => prev.filter((h) => h.id !== id));
+      if (activeSavedHikeId === id) {
+        setActiveSavedHikeId(null);
+      }
+      setStatusMessage('Deleted saved hike.');
+    },
+    [activeSavedHikeId]
+  );
+
   // Keyboard shortcuts
   useEffect(() => {
-    if (!activeViewpoint || replayOpen) return;
+    if (!activeViewpoint || replayOpen || saveModalOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.target as HTMLElement)?.tagName === 'INPUT' || (e.target as HTMLElement)?.tagName === 'SELECT') {
         return;
@@ -1478,7 +1613,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeViewpoint, replayOpen]);
+  }, [activeViewpoint, replayOpen, saveModalOpen]);
 
   const compassMarkers = useMemo(
     () =>
@@ -1499,6 +1634,9 @@ export default function App() {
         statusMessage={statusMessage}
         localMedia={localMedia}
         loadingLocalMedia={loadingLocalMedia}
+        savedHikes={savedHikes}
+        onLoadSavedHike={handleLoadSavedHike}
+        onDeleteSavedHike={handleDeleteSavedHike}
         onRefreshLocalMedia={handleRefreshLocalMedia}
         onImportLocalItems={handleImportLocalItems}
         onImportFiles={handleImportFiles}
@@ -1523,6 +1661,69 @@ export default function App() {
           terrainExaggeration={terrainExaggeration}
           onClose={() => setReplayOpen(false)}
         />
+      )}
+      {saveModalOpen && (
+        <div
+          className="import-progress-overlay"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Save Hike"
+          onClick={() => !savingHike && setSaveModalOpen(false)}
+        >
+          <div className="save-hike-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="save-hike-modal-top">
+              <strong>{activeSavedHikeId ? 'Save Hike Changes' : 'Save Hike'}</strong>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setSaveModalOpen(false)}
+                aria-label="Close save dialog"
+              >
+                <X size={15} />
+              </button>
+            </div>
+            <label className="field-label" htmlFor="save-hike-name-input">
+              Hike Name
+            </label>
+            <input
+              id="save-hike-name-input"
+              className="text-input"
+              value={saveDraftName}
+              onChange={(e) => setSaveDraftName(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') handleConfirmSaveHike(false);
+                if (e.key === 'Escape') setSaveModalOpen(false);
+              }}
+              autoFocus
+            />
+            <div className="save-hike-hint">
+              Saves {viewpoints.length} stop{viewpoints.length === 1 ? '' : 's'}, repaired GPS,
+              trail, pan tracking &amp; alignments so you can reopen instantly.
+            </div>
+            <div className="save-hike-actions">
+              {activeSavedHikeId && (
+                <button
+                  type="button"
+                  className="save-hike-btn"
+                  disabled={savingHike}
+                  onClick={() => handleConfirmSaveHike(true)}
+                >
+                  Save Copy
+                </button>
+              )}
+              <button
+                type="button"
+                id="btn-confirm-save-hike"
+                className="save-hike-btn primary"
+                disabled={savingHike}
+                onClick={() => handleConfirmSaveHike(false)}
+              >
+                <Save size={14} />
+                {savingHike ? 'Saving…' : activeSavedHikeId ? 'Update' : 'Save Hike'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
       {importProgress && (
         <div className="import-progress-overlay" role="status" aria-live="polite">
@@ -1621,6 +1822,16 @@ export default function App() {
           >
             <Film size={15} />
             <span>Replay</span>
+          </button>
+          <button
+            type="button"
+            id="btn-save-hike"
+            className={`header-action-btn ${justSaved ? 'saved-ok' : ''}`}
+            onClick={handleOpenSaveModal}
+            title={activeSavedHikeName ? `Save changes to "${activeSavedHikeName}"` : 'Save hike'}
+          >
+            {justSaved ? <BookmarkCheck size={15} /> : <Save size={15} />}
+            <span className="hide-xs">{justSaved ? 'Saved' : 'Save'}</span>
           </button>
           <button
             type="button"
@@ -1991,6 +2202,10 @@ export default function App() {
           localMedia={localMedia}
           loadingLocalMedia={loadingLocalMedia}
           importing={importing}
+          savedHikes={savedHikes}
+          activeSavedHikeId={activeSavedHikeId}
+          onLoadSavedHike={handleLoadSavedHike}
+          onDeleteSavedHike={handleDeleteSavedHike}
           onClose={() => setDrawerOpen(false)}
           onTabChange={setDrawerTab}
           onSelectViewpoint={handleJumpToViewpoint}

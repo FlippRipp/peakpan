@@ -28,6 +28,8 @@ import {
   reconstructHikeRoute,
 } from '../trailRouter';
 import { buildReplayTimeline, evaluateReplayFrame } from '../replayTimeline';
+import { repairBrokenGpsStops, snapInferredStopsToTrails } from '../gpsSanitizer';
+import { buildSavedHikeRecord } from '../savedHikes';
 import { GRAN_CANARIA_DEMO_VIEWPOINTS } from '../../demo/granCanariaDemo';
 import type { VideoCalibration, Viewpoint } from '../../types';
 
@@ -634,5 +636,95 @@ describe('DEM horizon synthesis, line-of-sight, skyline matcher & trail router',
     expect(fEnd.phase).toBe('finale');
     expect(fEnd.finaleOpacity).toBe(1);
     expect(fEnd.traveledDistM).toBeCloseTo(plan.totalDistanceM, 0);
+  });
+
+  it('detects and repairs broken GPS teleport outliers and snaps inferred stops onto trails', () => {
+    const dem = createGranCanariaSyntheticDem();
+    const graph = createGranCanariaDemoTrailGraph();
+    const base = GRAN_CANARIA_DEMO_VIEWPOINTS;
+
+    // Stop 1 (11:00) & Stop 3 (11:20) are genuine trail stops;
+    // Stop 2 (11:10) has a broken stale GPS jump 12 km north (impossible >20 m/s spike!)
+    const s1: Viewpoint = {
+      ...base[0],
+      id: 'gps-1',
+      gpsSource: 'exif-metadata',
+      recordedAt: '2026-12-27T11:00:00Z',
+    };
+    const s2Broken: Viewpoint = {
+      ...base[0],
+      id: 'gps-2-broken',
+      gpsSource: 'exif-metadata',
+      recordedAt: '2026-12-27T11:10:00Z',
+      location: {
+        lat: base[0].location.lat + 0.11, // ~12 km away!
+        lon: base[0].location.lon + 0.04,
+        alt: 300,
+      },
+    };
+    const s3: Viewpoint = {
+      ...base[1],
+      id: 'gps-3',
+      gpsSource: 'exif-metadata',
+      recordedAt: '2026-12-27T11:20:00Z',
+    };
+    const s4Missing: Viewpoint = {
+      ...base[1],
+      id: 'gps-4-missing',
+      gpsSource: 'unplaced',
+      recordedAt: '2026-12-27T11:35:00Z',
+      location: { lat: 27.9685, lon: -15.6114, alt: 1813 },
+    };
+    const s5: Viewpoint = {
+      ...base[2],
+      id: 'gps-5',
+      gpsSource: 'mp4-metadata',
+      recordedAt: '2026-12-27T11:50:00Z',
+    };
+
+    const res = repairBrokenGpsStops([s1, s2Broken, s3, s4Missing, s5], dem);
+    expect(res.repairedIds).toEqual(['gps-2-broken']);
+    expect(res.inferredUnplacedIds).toEqual(['gps-4-missing']);
+
+    const fixed2 = res.viewpoints.find((v) => v.id === 'gps-2-broken')!;
+    expect(fixed2.gpsSource).toBe('inferred');
+    // Halfway in time between s1 and s3 -> lat/lon should lie between s1 and s3 (not 12 km north!)
+    expect(fixed2.location.lat).toBeCloseTo((s1.location.lat + s3.location.lat) / 2, 3);
+    expect(fixed2.location.lon).toBeCloseTo((s1.location.lon + s3.location.lon) / 2, 3);
+    expect(fixed2.location.alt).toBeGreaterThan(1000);
+
+    // Snapping inferred stops to the trail graph refines them cleanly onto the walking trail
+    const snapped = snapInferredStopsToTrails(res.viewpoints, graph, dem);
+    const snapped2 = snapped.find((v) => v.id === 'gps-2-broken')!;
+    expect(snapped2.gpsSource).toBe('inferred');
+    expect(Math.abs(snapped2.location.lat - fixed2.location.lat)).toBeLessThan(0.05);
+  });
+
+  it('serializes Saved Hikes preserving local Termux media links while stripping ephemeral blob URLs', () => {
+    const dem = createGranCanariaSyntheticDem();
+    const graph = createGranCanariaDemoTrailGraph();
+    const base = GRAN_CANARIA_DEMO_VIEWPOINTS;
+    const localPhoto: Viewpoint = {
+      ...base[0],
+      id: 'sv-1',
+      source: 'photo',
+      imageUrl: '/api/local-media/file?name=PXL_20261227_120008372.jpg',
+    };
+    const blobVideo: Viewpoint = {
+      ...base[1],
+      id: 'sv-2',
+      source: 'video',
+      videoUrl: 'blob:http://localhost:8080/temp-uuid',
+    };
+
+    const route = reconstructHikeRoute([localPhoto, blobVideo], graph, dem);
+    const record = buildSavedHikeRecord('hike-test-1', 'Roque Nublo Loop', [localPhoto, blobVideo], route);
+
+    expect(record.id).toBe('hike-test-1');
+    expect(record.name).toBe('Roque Nublo Loop');
+    expect(record.stopCount).toBe(2);
+    expect(record.hasLocalMediaLinks).toBe(true);
+    expect(record.viewpoints[0].imageUrl).toBe('/api/local-media/file?name=PXL_20261227_120008372.jpg');
+    expect(record.viewpoints[1].videoUrl).toBeUndefined();
   });
 });

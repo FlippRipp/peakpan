@@ -14,8 +14,10 @@ import {
 } from 'lucide-react';
 import type { Peak, SkylineMatchResult, VideoCalibration, Viewpoint } from '../types';
 import type { LocalMediaIndex, LocalMediaItem } from '../engine/localMedia';
+import type { SavedHikeSummary } from '../engine/savedHikes';
 import type { InteractionMode } from './VideoPanViewport';
 import { LocalCameraPicker } from './LocalCameraPicker';
+import { SavedHikesCard } from './SavedHikesCard';
 
 export type DrawerTab = 'viewpoints' | 'import' | 'calibrate';
 
@@ -35,6 +37,10 @@ interface ControlDrawerProps {
   localMedia: LocalMediaIndex | null;
   loadingLocalMedia: boolean;
   importing: boolean;
+  savedHikes: SavedHikeSummary[];
+  activeSavedHikeId: string | null;
+  onLoadSavedHike: (id: string) => void;
+  onDeleteSavedHike: (id: string) => void;
   onClose: () => void;
   onTabChange: (tab: DrawerTab) => void;
   onSelectViewpoint: (id: string) => void;
@@ -81,6 +87,10 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
   localMedia,
   loadingLocalMedia,
   importing,
+  savedHikes,
+  activeSavedHikeId,
+  onLoadSavedHike,
+  onDeleteSavedHike,
   onClose,
   onTabChange,
   onSelectViewpoint,
@@ -178,6 +188,7 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
                     const stopNum = stopNumberById.get(vp.id);
                     const clock = formatCaptureClock(vp.recordedAt);
                     const isUnplaced = vp.gpsSource === 'unplaced';
+                    const isInferred = vp.gpsSource === 'inferred';
                     return (
                       <div
                         key={vp.id}
@@ -199,7 +210,7 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
                               {clock ? `${clock} · ` : ''}
                               {isUnplaced
                                 ? 'No GPS'
-                                : `${vp.location.lat.toFixed(4)}°, ${vp.location.lon.toFixed(4)}° · ${Math.round(vp.location.alt)} m`}
+                                : `${isInferred ? 'GPS inferred · ' : ''}${vp.location.lat.toFixed(4)}°, ${vp.location.lon.toFixed(4)}° · ${Math.round(vp.location.alt)} m`}
                             </div>
                           </div>
                         </div>
@@ -327,6 +338,14 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
 
         {activeTab === 'import' && (
           <>
+            <SavedHikesCard
+              hikes={savedHikes}
+              activeSavedId={activeSavedHikeId}
+              compact
+              onLoadHike={onLoadSavedHike}
+              onDeleteHike={onDeleteSavedHike}
+            />
+
             <LocalCameraPicker
               localMedia={localMedia}
               loadingIndex={loadingLocalMedia}

@@ -2515,4 +2515,168 @@ select {
   }
 }
 
+/* Header Save button feedback */
+.header-action-btn.saved-ok {
+  border-color: hsla(156, 62%, 52%, 0.7);
+  background: hsla(156, 56%, 44%, 0.22);
+  color: #9bf0cb;
+}
+
+/* Saved Hikes Library Card */
+.saved-hikes-card {
+  width: 100%;
+  background: hsla(220, 18%, 12%, 0.88);
+  border: 1px solid hsla(162, 48%, 50%, 0.34);
+  border-radius: 13px;
+  padding: 12px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  text-align: left;
+}
+
+.saved-hikes-card.compact {
+  padding: 10px 11px;
+  border-radius: 10px;
+}
+
+.saved-hikes-header {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.saved-hikes-ic {
+  color: var(--accent-sage);
+  flex-shrink: 0;
+}
+
+.saved-hikes-title {
+  font-size: 0.84rem;
+  font-weight: 700;
+  color: var(--ink-primary);
+}
+
+.saved-hikes-sub {
+  font-size: 0.7rem;
+  color: var(--ink-muted);
+}
+
+.saved-hikes-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 210px;
+  overflow-y: auto;
+}
+
+.saved-hike-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 9px;
+  background: hsla(220, 16%, 16%, 0.82);
+  border: 1px solid hsla(220, 15%, 30%, 0.45);
+}
+
+.saved-hike-row.active {
+  border-color: hsla(162, 55%, 52%, 0.65);
+  background: hsla(162, 42%, 22%, 0.28);
+}
+
+.saved-hike-open {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: transparent;
+  border: none;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  padding: 2px 0;
+}
+
+.saved-hike-open-ic {
+  color: var(--accent-terracotta);
+  flex-shrink: 0;
+}
+
+.saved-hike-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.saved-hike-name {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--ink-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.saved-hike-meta {
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  color: var(--ink-muted);
+}
+
+/* Save Hike Dialog Modal */
+.save-hike-modal {
+  width: min(390px, 100%);
+  background: hsla(220, 18%, 11%, 0.97);
+  border: 1px solid hsla(24, 75%, 58%, 0.42);
+  border-radius: 14px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  box-shadow: 0 18px 46px rgba(0, 0, 0, 0.58);
+}
+
+.save-hike-modal-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.92rem;
+  color: var(--ink-primary);
+}
+
+.save-hike-hint {
+  font-size: 0.72rem;
+  line-height: 1.4;
+  color: var(--ink-muted);
+}
+
+.save-hike-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.save-hike-btn {
+  height: 36px;
+  padding: 0 14px;
+  border-radius: 9px;
+  border: 1px solid var(--border-subtle);
+  background: hsla(220, 15%, 19%, 0.9);
+  color: var(--ink-primary);
+  font-size: 0.8rem;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.save-hike-btn.primary {
+  background: var(--accent-terracotta);
+  border-color: rgba(255, 255, 255, 0.2);
+  color: #fff;
+}
+
 

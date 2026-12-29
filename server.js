@@ -458,6 +458,142 @@ async function handleLocalMediaThumb(req, res, reqUrl) {
   await handleLocalMediaFile(req, res, reqUrl);
 }
 
+function resolveSavedHikesDir() {
+  if (IS_CLOUD_RUN) return null;
+  return process.env.PEAKPAN_HIKES_DIR || path.join(os.homedir(), '.peakpan', 'hikes');
+}
+
+function isValidHikeId(id) {
+  return typeof id === 'string' && /^[a-zA-Z0-9_-]{3,80}$/.test(id);
+}
+
+async function readJsonBody(req, maxBytes = 8 * 1024 * 1024) {
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > maxBytes) throw new Error('Payload too large');
+    chunks.push(chunk);
+  }
+  return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+}
+
+async function handleListSavedHikes(res) {
+  const dir = resolveSavedHikesDir();
+  if (!dir) {
+    res.writeHead(404);
+    res.end();
+    return;
+  }
+
+  let entries = [];
+  try {
+    entries = await fs.readdir(dir);
+  } catch {
+    // Directory not created yet -> empty saved hikes list
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({ storage: 'disk', hikes: [] }));
+    return;
+  }
+
+  const hikes = [];
+  for (const name of entries) {
+    if (!name.endsWith('.json')) continue;
+    try {
+      const raw = await fs.readFile(path.join(dir, name), 'utf8');
+      const rec = JSON.parse(raw);
+      if (rec && isValidHikeId(rec.id) && Array.isArray(rec.viewpoints)) {
+        hikes.push({
+          id: rec.id,
+          name: String(rec.name || rec.id),
+          savedAt: String(rec.savedAt || ''),
+          hikeDate: rec.hikeDate ?? null,
+          stopCount: Number(rec.stopCount ?? rec.viewpoints.length),
+          totalDistanceM: Number(rec.totalDistanceM ?? 0),
+          totalVerticalM: Number(rec.totalVerticalM ?? 0),
+          hasLocalMediaLinks: Boolean(rec.hasLocalMediaLinks),
+        });
+      }
+    } catch {
+      // Skip corrupted file
+    }
+  }
+
+  hikes.sort((a, b) => b.savedAt.localeCompare(a.savedAt));
+  res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(JSON.stringify({ storage: 'disk', hikes }));
+}
+
+async function handleSaveHike(req, res) {
+  const dir = resolveSavedHikesDir();
+  if (!dir) {
+    res.writeHead(404);
+    res.end();
+    return;
+  }
+
+  let body;
+  try {
+    body = await readJsonBody(req);
+  } catch {
+    res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ error: 'Invalid JSON body' }));
+    return;
+  }
+
+  if (!body || !isValidHikeId(body.id) || !Array.isArray(body.viewpoints)) {
+    res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ error: 'Invalid hike payload' }));
+    return;
+  }
+
+  await fs.mkdir(dir, { recursive: true });
+  const target = path.join(dir, `${body.id}.json`);
+  const tmp = `${target}.tmp`;
+  await fs.writeFile(tmp, JSON.stringify(body, null, 2), 'utf8');
+  await fs.rename(tmp, target);
+
+  const summary = {
+    id: body.id,
+    name: String(body.name || body.id),
+    savedAt: String(body.savedAt || new Date().toISOString()),
+    hikeDate: body.hikeDate ?? null,
+    stopCount: Number(body.stopCount ?? body.viewpoints.length),
+    totalDistanceM: Number(body.totalDistanceM ?? 0),
+    totalVerticalM: Number(body.totalVerticalM ?? 0),
+    hasLocalMediaLinks: Boolean(body.hasLocalMediaLinks),
+  };
+
+  res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(JSON.stringify({ ok: true, hike: summary }));
+}
+
+async function handleGetOrDeleteSavedHike(req, res, id) {
+  const dir = resolveSavedHikesDir();
+  if (!dir || !isValidHikeId(id)) {
+    res.writeHead(400);
+    res.end();
+    return;
+  }
+
+  const target = path.join(dir, `${id}.json`);
+  if (req.method === 'DELETE') {
+    await fs.unlink(target).catch(() => {});
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ ok: true }));
+    return;
+  }
+
+  try {
+    const raw = await fs.readFile(target, 'utf8');
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(raw);
+  } catch {
+    res.writeHead(404, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ error: 'Saved hike not found' }));
+  }
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     const reqUrl = new URL(req.url || '/', `http://localhost:${PORT}`);
@@ -474,6 +610,21 @@ const server = http.createServer(async (req, res) => {
 
     if (!IS_CLOUD_RUN && reqUrl.pathname === '/api/local-media/file') {
       await handleLocalMediaFile(req, res, reqUrl);
+      return;
+    }
+
+    if (!IS_CLOUD_RUN && reqUrl.pathname === '/api/hikes') {
+      if (req.method === 'POST') {
+        await handleSaveHike(req, res);
+      } else {
+        await handleListSavedHikes(res);
+      }
+      return;
+    }
+
+    if (!IS_CLOUD_RUN && reqUrl.pathname.startsWith('/api/hikes/')) {
+      const id = decodeURIComponent(reqUrl.pathname.slice('/api/hikes/'.length));
+      await handleGetOrDeleteSavedHike(req, res, id);
       return;
     }
 

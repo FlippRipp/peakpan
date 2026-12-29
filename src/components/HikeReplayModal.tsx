@@ -377,6 +377,7 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
   const lastAppliedBgKeyRef = useRef<string>('');
   const lastTraveledKeyRef = useRef<string>('');
   const lastConeKeyRef = useRef<string>('');
+  const lastIconScaleRef = useRef<number>(-1);
   const decodedPhotoRef = useRef<Record<string, string>>({});
   const warmImagesRef = useRef<Map<string, HTMLImageElement>>(new Map());
   const hideTimerRef = useRef<number | null>(null);
@@ -781,6 +782,44 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
       }
 
       if (!mapReady) return;
+
+      // Scale down draped stop dots, hiker beacon, and trail lines smoothly as the virtual camera
+      // dives toward eye level so 2D terrain-draped circles never magnify into blurry screen blobs!
+      const rawScale = Math.max(0, 1 - Math.min(1, cam.firstPersonWeight * 1.55));
+      const iconScale = Number((rawScale * rawScale).toFixed(2));
+      const trailFade = Number(Math.max(0, 1 - Math.min(1, cam.firstPersonWeight * 1.25)).toFixed(2));
+
+      if (snapCamera || lastIconScaleRef.current !== iconScale) {
+        lastIconScaleRef.current = iconScale;
+        if (map.getLayer('replay-stop-dots')) {
+          map.setPaintProperty('replay-stop-dots', 'circle-radius', 4.2 * iconScale);
+          map.setPaintProperty('replay-stop-dots', 'circle-stroke-width', 2 * iconScale);
+          map.setPaintProperty('replay-stop-dots', 'circle-opacity', 0.85 * iconScale);
+          map.setPaintProperty('replay-stop-dots', 'circle-stroke-opacity', 0.85 * iconScale);
+        }
+        if (map.getLayer('replay-beacon-halo')) {
+          map.setPaintProperty('replay-beacon-halo', 'circle-radius', 13 * iconScale);
+          map.setPaintProperty('replay-beacon-halo', 'circle-opacity', 0.62 * iconScale);
+        }
+        if (map.getLayer('replay-beacon-core')) {
+          map.setPaintProperty('replay-beacon-core', 'circle-radius', 6.2 * iconScale);
+          map.setPaintProperty('replay-beacon-core', 'circle-stroke-width', 3 * iconScale);
+          map.setPaintProperty('replay-beacon-core', 'circle-opacity', iconScale);
+          map.setPaintProperty('replay-beacon-core', 'circle-stroke-opacity', iconScale);
+        }
+        if (map.getLayer('replay-traveled-glow')) {
+          map.setPaintProperty('replay-traveled-glow', 'line-opacity', 0.56 * trailFade);
+        }
+        if (map.getLayer('replay-traveled-casing')) {
+          map.setPaintProperty('replay-traveled-casing', 'line-opacity', 0.72 * trailFade);
+        }
+        if (map.getLayer('replay-traveled-core')) {
+          map.setPaintProperty('replay-traveled-core', 'line-opacity', 0.98 * trailFade);
+        }
+        if (map.getLayer('replay-ghost-line')) {
+          map.setPaintProperty('replay-ghost-line', 'line-opacity', trailFade);
+        }
+      }
 
       // Progressive traveled trail GeoJSON (skip redundant worker serialization when stationary)
       const traveledKey = `${Math.round(f.traveledDistM)}:${f.beacon.visible ? 1 : 0}:${f.beacon.lat.toFixed(5)},${f.beacon.lon.toFixed(5)}`;
