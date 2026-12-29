@@ -469,6 +469,61 @@ const DemoReplayFrame: React.FC<{
   return <canvas ref={canvasRef} className="replay-media-canvas" />;
 };
 
+/**
+ * Isolated <video> host for Replay slots. Keeps an outgoing video frozen on its last decoded
+ * frame while the next stop crossfades directly over it (zero fade-to-black!), and releases
+ * the HTTP stream & Android MediaCodec decoder cleanly only when the slot actually unmounts.
+ */
+const ReplayVideoEl: React.FC<{
+  src: string;
+  isPrimary: boolean;
+  isMuted: boolean;
+  videoRef: React.MutableRefObject<HTMLVideoElement | null>;
+  onCanPlay: (vid: HTMLVideoElement) => void;
+}> = ({ src, isPrimary, isMuted, videoRef, onCanPlay }) => {
+  const localRef = useRef<HTMLVideoElement | null>(null);
+
+  useEffect(() => {
+    const vid = localRef.current;
+    if (isPrimary) {
+      videoRef.current = vid;
+    } else if (vid && !vid.paused) {
+      vid.pause();
+    }
+    return () => {
+      if (isPrimary && videoRef.current === vid) {
+        videoRef.current = null;
+      }
+    };
+  }, [isPrimary, videoRef]);
+
+  useEffect(() => {
+    const vid = localRef.current;
+    return () => {
+      if (!vid) return;
+      try {
+        vid.pause();
+        vid.removeAttribute('src');
+        vid.load();
+      } catch {
+        // ignore cleanup error
+      }
+    };
+  }, []);
+
+  return (
+    <video
+      ref={localRef}
+      src={src}
+      className="replay-media-el"
+      playsInline
+      preload="auto"
+      muted={!isPrimary || isMuted}
+      onCanPlay={(e) => onCanPlay(e.currentTarget)}
+    />
+  );
+};
+
 function dampCameraPose(
   prev: ReplayCameraState,
   target: ReplayCameraState,
@@ -1041,12 +1096,16 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
     }
 
     if (primaryMediaSlotRef.current) {
-      const slotOpacity = f.media.prevStop ? f.media.crossfadeAlpha : 1;
-      const scale = f.media.activeStop ? f.media.kenBurnsScale : 1;
-      primaryMediaSlotRef.current.style.opacity =
-        slotOpacity <= 0.001 ? '0' : slotOpacity >= 0.999 ? '1' : slotOpacity.toFixed(3);
-      primaryMediaSlotRef.current.style.transform =
-        Math.abs(scale - 1) > 0.0002 ? `scale3d(${scale.toFixed(4)}, ${scale.toFixed(4)}, 1)` : 'none';
+      const slotStopId = primaryMediaSlotRef.current.dataset.stopId;
+      const activeStopId = f.media.activeStop?.viewpoint.id;
+      if (!activeStopId || !slotStopId || slotStopId === activeStopId) {
+        const slotOpacity = f.media.prevStop ? f.media.crossfadeAlpha : 1;
+        const scale = f.media.activeStop ? f.media.kenBurnsScale : 1;
+        primaryMediaSlotRef.current.style.opacity =
+          slotOpacity <= 0.001 ? '0' : slotOpacity >= 0.999 ? '1' : slotOpacity.toFixed(3);
+        primaryMediaSlotRef.current.style.transform =
+          Math.abs(scale - 1) > 0.0002 ? `scale3d(${scale.toFixed(4)}, ${scale.toFixed(4)}, 1)` : 'none';
+      }
     }
 
     if (hudPillRef.current) {
@@ -1099,11 +1158,6 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
       if (!map) return;
 
       const mediaFullyOpaque = f.phase === 'media' && f.media.opacity >= 0.995;
-      // While a photo/video is fading in over the stationary aligned 3D viewpoint, pause MapLibre
-      // camera & worker churn so 100% of the mobile GPU renders the smooth dissolve!
-      const mediaFadingIn =
-        f.phase === 'media' && f.media.opacity > 0.015 && f.media.opacity < 0.995 && !snapCamera;
-      if (mediaFadingIn) return;
 
       // Real-time critically-damped gimbal smoothing during continuous playback; exact snap when scrubbing or opaque
       let cam: ReplayCameraState;
@@ -1265,9 +1319,15 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
         }
       }
 
-      // Throttle full polyline GeoJSON worker serialization (~11Hz / >=14m) to eliminate mobile stutters!
+      // Throttle full polyline GeoJSON worker serialization (~11Hz / >=14m during travel,
+      // tighter >=1.5m flush during zoom-in arrival so the trail visually touches the stop!)
       const distDelta = Math.abs(f.traveledDistM - lastTrailSyncDistRef.current);
-      if (snapCamera || (distDelta >= 14 && nowMs - lastTrailSyncMsRef.current >= 90)) {
+      const shouldSyncTrail =
+        snapCamera ||
+        (f.phase === 'zoom-in' && distDelta >= 1.5 && nowMs - lastTrailSyncMsRef.current >= 45) ||
+        (f.phase === 'media' && distDelta >= 0.5) ||
+        (distDelta >= 14 && nowMs - lastTrailSyncMsRef.current >= 90);
+      if (shouldSyncTrail) {
         lastTrailSyncMsRef.current = nowMs;
         lastTrailSyncDistRef.current = f.traveledDistM;
         const traveledSrc = map.getSource('replay-traveled') as maplibregl.GeoJSONSource | undefined;
@@ -1450,23 +1510,6 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
         })()
       : null;
   const displayedPrimaryStop = frame.media.activeStop ?? prewarmEntryStop;
-  const displayedPrimaryVideoId =
-    displayedPrimaryStop?.viewpoint.source === 'video' ? displayedPrimaryStop.viewpoint.id : null;
-
-  // Explicitly release <video> HTTP socket & Android MediaCodec decoder whenever the mounted video unmounts or switches
-  useEffect(() => {
-    const vid = videoRef.current;
-    return () => {
-      if (!vid) return;
-      try {
-        vid.pause();
-        vid.removeAttribute('src');
-        vid.load();
-      } catch {
-        // ignore cleanup error
-      }
-    };
-  }, [displayedPrimaryVideoId]);
 
   const videoProgressRef = useRef<{ id: string | null; lastTime: number; stalledSec: number }>({
     id: null,
@@ -1501,12 +1544,13 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
           curSeg &&
           vid;
 
-        // Zero-snap photo gate: if about to fade in a photo still decoding, prioritize it immediately
-        // and hold cleanly for at most 1.8s (never deadlock playback if a photo is slow/corrupt!)
+        // Zero-snap photo gate: if about to fade in a photo (during zoom-in aligning or cluster
+        // crossfade) that is still decoding, prioritize it immediately and hold cleanly up to 1.8s.
         const nextTimeCandidate = replayTimeRef.current + dt * speedRef.current;
         const nextEvalPreview = evaluateReplayFrame(plan, nextTimeCandidate);
         const upcomingPhoto =
-          nextEvalPreview.phase === 'media' &&
+          (nextEvalPreview.phase === 'media' || nextEvalPreview.phase === 'zoom-in') &&
+          nextEvalPreview.media.opacity > 0.002 &&
           nextEvalPreview.media.activeStop?.viewpoint.source === 'photo'
             ? nextEvalPreview.media.activeStop
             : null;
@@ -1749,6 +1793,7 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
         <div
           key={vp.id}
           ref={isPrimary ? primaryMediaSlotRef : undefined}
+          data-stop-id={vp.id}
           className="replay-media-slot"
           style={slotStyle}
         >
@@ -1766,19 +1811,18 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
         <div
           key={vp.id}
           ref={isPrimary ? primaryMediaSlotRef : undefined}
+          data-stop-id={vp.id}
           className="replay-media-slot"
           style={{ opacity }}
         >
-          <video
-            ref={isPrimary ? videoRef : undefined}
+          <ReplayVideoEl
             src={vp.videoUrl}
-            className="replay-media-el"
-            playsInline
-            preload="auto"
-            muted={!isPrimary || isMuted}
-            onCanPlay={(e) => {
+            isPrimary={isPrimary}
+            isMuted={isMuted}
+            videoRef={videoRef}
+            onCanPlay={(vid) => {
               if (isPrimary && frame.phase === 'media' && isPlayingRef.current) {
-                tryPlayVideo(e.currentTarget);
+                tryPlayVideo(vid);
               }
             }}
           />
@@ -1789,6 +1833,7 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
       <div
         key={vp.id}
         ref={isPrimary ? primaryMediaSlotRef : undefined}
+        data-stop-id={vp.id}
         className="replay-media-slot"
         style={{ opacity }}
       >

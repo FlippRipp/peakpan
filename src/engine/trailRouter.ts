@@ -507,6 +507,11 @@ export function reconstructHikeRoute(
     stopCumulativeDistM.push(0);
   }
 
+  const stopFullPathIndices: number[] = [];
+  if (ordered.length > 0) {
+    stopFullPathIndices.push(0);
+  }
+
   let runningPathDist = 0;
 
   for (let i = 0; i < ordered.length - 1; i++) {
@@ -570,6 +575,7 @@ export function reconstructHikeRoute(
 
     runningPathDist += legDist;
     stopCumulativeDistM.push(runningPathDist);
+    stopFullPathIndices.push(Math.max(0, fullPath.length - 1));
 
     legs.push({
       fromViewpointId: a.id,
@@ -581,7 +587,14 @@ export function reconstructHikeRoute(
     });
   }
 
-  const stats = computeHikeStats(ordered, legs, fullPath, stopCumulativeDistM, dem);
+  const stats = computeHikeStats(
+    ordered,
+    legs,
+    fullPath,
+    stopCumulativeDistM,
+    dem,
+    stopFullPathIndices
+  );
 
   return {
     orderedViewpointIds: ordered.map((v) => v.id),
@@ -589,6 +602,68 @@ export function reconstructHikeRoute(
     fullPath,
     stats,
     trailSource: graph.source,
+  };
+}
+
+/**
+ * Projects a geographic coordinate `(lat, lon)` onto the exact closest point along the
+ * continuous trail `profile` polyline within `[minDistM, maxDistM]`.
+ */
+export function projectPointOntoProfile(
+  profile: ElevationSample[],
+  lat: number,
+  lon: number,
+  minDistM: number,
+  maxDistM: number
+): { distM: number; errorM: number } {
+  if (profile.length === 0) return { distM: minDistM, errorM: 0 };
+  if (profile.length === 1) {
+    return {
+      distM: profile[0].distM,
+      errorM: haversineDistanceM(lat, lon, profile[0].lat, profile[0].lon),
+    };
+  }
+
+  const cosLat = Math.max(0.15, Math.cos((lat * Math.PI) / 180));
+  const toXM = (lo: number) => (lo - lon) * 111320 * cosLat;
+  const toYM = (la: number) => (la - lat) * 111320;
+
+  let bestDistM = Math.max(minDistM, Math.min(maxDistM, profile[0].distM));
+  let bestErrSq = Infinity;
+
+  for (let i = 0; i < profile.length - 1; i++) {
+    const a = profile[i];
+    const b = profile[i + 1];
+    if (b.distM < minDistM - 1e-3) continue;
+    if (a.distM > maxDistM + 1e-3) break;
+
+    const ax = toXM(a.lon);
+    const ay = toYM(a.lat);
+    const bx = toXM(b.lon);
+    const by = toYM(b.lat);
+    const abx = bx - ax;
+    const aby = by - ay;
+    const abLenSq = abx * abx + aby * aby;
+
+    const segSpan = Math.max(1e-6, b.distM - a.distM);
+    const tLo = Math.max(0, Math.min(1, (minDistM - a.distM) / segSpan));
+    const tHi = Math.max(tLo, Math.min(1, (maxDistM - a.distM) / segSpan));
+
+    let t = abLenSq > 1e-6 ? -(ax * abx + ay * aby) / abLenSq : tLo;
+    t = Math.max(tLo, Math.min(tHi, t));
+
+    const px = ax + abx * t;
+    const py = ay + aby * t;
+    const errSq = px * px + py * py;
+    if (errSq < bestErrSq) {
+      bestErrSq = errSq;
+      bestDistM = a.distM + segSpan * t;
+    }
+  }
+
+  return {
+    distM: bestDistM,
+    errorM: Number.isFinite(bestErrSq) ? Math.sqrt(bestErrSq) : 0,
   };
 }
 
@@ -601,22 +676,28 @@ export function computeHikeStats(
   legs: ReconstructedLeg[],
   fullPath: Array<{ lat: number; lon: number }>,
   stopCumulativeDistM: number[],
-  dem: ElevationField
+  dem: ElevationField,
+  stopFullPathIndices?: number[]
 ): HikeStats {
   const profile: ElevationSample[] = [];
   const stepM = 30;
   let totalDist3D = 0;
   let flatDist = 0;
 
+  // Map fullPath vertex index -> exact 3D cumulative distance along `profile`
+  const vertexDist3D = new Float64Array(Math.max(1, fullPath.length));
+
   if (fullPath.length === 1) {
     const p = fullPath[0];
     const alt = orderedViewpoints[0]?.location.alt || dem.sampleElevation(p.lat, p.lon);
     profile.push({ distM: 0, altM: alt, lat: p.lat, lon: p.lon });
+    vertexDist3D[0] = 0;
   } else if (fullPath.length >= 2) {
     let prevLat = fullPath[0].lat;
     let prevLon = fullPath[0].lon;
     let prevAlt = dem.sampleElevation(prevLat, prevLon);
     profile.push({ distM: 0, altM: prevAlt, lat: prevLat, lon: prevLon });
+    vertexDist3D[0] = 0;
 
     for (let i = 1; i < fullPath.length; i++) {
       const next = fullPath[i];
@@ -638,6 +719,7 @@ export function computeHikeStats(
         profile.push({ distM: totalDist3D, altM: alt, lat, lon });
       }
 
+      vertexDist3D[i] = totalDist3D;
       prevLat = next.lat;
       prevLon = next.lon;
       prevAlt = profile[profile.length - 1].altM;
@@ -670,14 +752,68 @@ export function computeHikeStats(
     maxAltM = 0;
   }
 
-  // Scale stop flat distances to 3D profile length
+  // Compute each stop's exact anchor distance along `profile` (no global scale3D drift!),
+  // then refine it to the exact closest point on the trail polyline monotonically so
+  // Replay & Elevation Profile ALWAYS align to the nearest spot on the path.
   const scale3D = flatDist > 1 ? totalDist3D / flatDist : 1;
+  const roughStopDists: number[] = orderedViewpoints.map((_, idx) => {
+    const vIdx = stopFullPathIndices?.[idx];
+    if (vIdx !== undefined && vIdx >= 0 && vIdx < vertexDist3D.length) {
+      return vertexDist3D[vIdx];
+    }
+    return Math.min(totalDist3D, (stopCumulativeDistM[idx] ?? 0) * scale3D);
+  });
+
+  const snappedStopDists: number[] = new Array(orderedViewpoints.length).fill(0);
+  let minAllowedDist = 0;
+  for (let idx = 0; idx < orderedViewpoints.length; idx++) {
+    const vp = orderedViewpoints[idx];
+    const rough = roughStopDists[idx] ?? 0;
+    const prevRough = idx > 0 ? roughStopDists[idx - 1] ?? 0 : 0;
+    const nextRough =
+      idx < orderedViewpoints.length - 1 ? roughStopDists[idx + 1] ?? totalDist3D : totalDist3D;
+
+    if (profile.length < 2) {
+      snappedStopDists[idx] = Math.max(minAllowedDist, rough);
+    } else if (idx === 0) {
+      // First stop anchors near the trail start (within the first leg)
+      const searchHi = Math.min(totalDist3D, Math.max(rough + 80, Math.min(nextRough, rough + 250)));
+      const proj = projectPointOntoProfile(profile, vp.location.lat, vp.location.lon, 0, searchHi);
+      snappedStopDists[idx] = proj.distM;
+    } else if (idx === orderedViewpoints.length - 1) {
+      // Last stop anchors near the trail end (after previous stop)
+      const searchLo = Math.max(minAllowedDist, Math.min(rough - 80, prevRough));
+      const proj = projectPointOntoProfile(
+        profile,
+        vp.location.lat,
+        vp.location.lon,
+        searchLo,
+        totalDist3D
+      );
+      snappedStopDists[idx] = Math.max(minAllowedDist, proj.distM);
+    } else {
+      // Intermediate stops search cleanly across the neighboring legs around their leg vertex
+      // (staying monotonic so out-and-back hikes always match the right pass!)
+      const searchLo = Math.max(minAllowedDist, prevRough);
+      const searchHi = Math.min(totalDist3D, Math.max(rough, nextRough));
+      const proj = projectPointOntoProfile(
+        profile,
+        vp.location.lat,
+        vp.location.lon,
+        searchLo,
+        Math.max(searchLo, searchHi)
+      );
+      snappedStopDists[idx] = Math.max(minAllowedDist, proj.distM);
+    }
+    minAllowedDist = snappedStopDists[idx];
+  }
+
   const stopMarkers: RouteStopMarker[] = orderedViewpoints.map((vp, idx) => ({
     viewpointId: vp.id,
     stopNumber: idx + 1,
     name: vp.name,
     source: vp.source,
-    distM: (stopCumulativeDistM[idx] ?? 0) * scale3D,
+    distM: snappedStopDists[idx],
     altM: vp.location.alt > 0 ? vp.location.alt : dem.sampleElevation(vp.location.lat, vp.location.lon),
     lat: vp.location.lat,
     lon: vp.location.lon,

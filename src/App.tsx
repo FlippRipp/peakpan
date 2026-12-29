@@ -80,7 +80,9 @@ import {
 } from './engine/savedHikes';
 import { trackVideoPanMotion } from './engine/motionTracker';
 import {
+  assessSkylineForAutoAlign,
   extractSkylineWithWeights,
+  isReliableSkylineMatch,
   matchMultiFrameVideoSkyline,
   matchSkylineToHorizon,
   type VideoSkylineSample,
@@ -719,19 +721,29 @@ export default function App() {
               await new Promise((r) => setTimeout(r, 0));
               const dem = await getDemForStop(vp.location.lat, vp.location.lon);
               if (dem.source === 'terrarium') {
-                const horizon = computeHorizonProfile(dem, vp.location, vp.cameraHeightM, {
-                  stepDeg: 0.25,
-                  maxDistanceM: 42000,
-                });
-                const match = matchMultiFrameVideoSkyline(
-                  trackRes.sampledSkylines,
-                  horizon,
-                  { hfovDeg: vp.calibration.hfovDeg, aspectRatio: vpAspect }
+                const poseBase = { hfovDeg: vp.calibration.hfovDeg, aspectRatio: vpAspect };
+                const clearSamples = trackRes.sampledSkylines.filter(
+                  (s) => !s.quality || assessSkylineForAutoAlign({ quality: s.quality }, poseBase).hasClearSkyline
                 );
-                vp.calibration.startYawDeg = match.startYawDeg;
-                vp.calibration.basePitchDeg = match.basePitchDeg;
-                vp.calibration.panRateScale = match.panRateScale;
-                vp.calibration.calibratedBy = 'skyline';
+                if (clearSamples.length >= 2) {
+                  const horizon = computeHorizonProfile(dem, vp.location, vp.cameraHeightM, {
+                    stepDeg: 0.25,
+                    maxDistanceM: 42000,
+                  });
+                  const priorYawDeg =
+                    vp.calibration.calibratedBy === 'exif-compass'
+                      ? vp.calibration.startYawDeg
+                      : undefined;
+                  const match = matchMultiFrameVideoSkyline(clearSamples, horizon, poseBase, {
+                    priorYawDeg,
+                  });
+                  if (isReliableSkylineMatch(match, true)) {
+                    vp.calibration.startYawDeg = match.startYawDeg;
+                    vp.calibration.basePitchDeg = match.basePitchDeg;
+                    vp.calibration.panRateScale = match.panRateScale;
+                    vp.calibration.calibratedBy = 'skyline';
+                  }
+                }
                 autoAlignedIdsRef.current.add(vp.id);
               }
             }
@@ -747,7 +759,7 @@ export default function App() {
           setImportProgress({
             fraction: itemStart + itemSpan * 0.35,
             label: `Processing ${i + 1} of ${total}`,
-            detail: `Aligning photo skyline: ${vp.name}`,
+            detail: `Checking mountain skyline: ${vp.name}`,
           });
           await new Promise((r) => setTimeout(r, 0));
 
@@ -756,26 +768,32 @@ export default function App() {
             if (dem.source === 'terrarium') {
               const imgData = await captureImageDataFromUrl(vp.imageUrl, 360);
               if (imgData) {
-                const horizon = computeHorizonProfile(dem, vp.location, vp.cameraHeightM, {
-                  stepDeg: 0.25,
-                  maxDistanceM: 42000,
-                });
-                const { skylineNormY, weights } = extractSkylineWithWeights(imgData, 112);
-                const priorYawDeg =
-                  vp.calibration.calibratedBy === 'exif-compass'
-                    ? vp.calibration.startYawDeg
-                    : undefined;
-                const match = matchSkylineToHorizon(
-                  skylineNormY,
-                  horizon,
-                  { hfovDeg: vp.calibration.hfovDeg, aspectRatio: vpAspect },
-                  0,
-                  0,
-                  { weights, priorYawDeg }
-                );
-                vp.calibration.startYawDeg = match.startYawDeg;
-                vp.calibration.basePitchDeg = match.basePitchDeg;
-                vp.calibration.calibratedBy = 'skyline';
+                const poseBase = { hfovDeg: vp.calibration.hfovDeg, aspectRatio: vpAspect };
+                const extracted = extractSkylineWithWeights(imgData, 112);
+                const suitability = assessSkylineForAutoAlign(extracted, poseBase);
+                if (suitability.hasClearSkyline) {
+                  const horizon = computeHorizonProfile(dem, vp.location, vp.cameraHeightM, {
+                    stepDeg: 0.25,
+                    maxDistanceM: 42000,
+                  });
+                  const priorYawDeg =
+                    vp.calibration.calibratedBy === 'exif-compass'
+                      ? vp.calibration.startYawDeg
+                      : undefined;
+                  const match = matchSkylineToHorizon(
+                    extracted.skylineNormY,
+                    horizon,
+                    poseBase,
+                    0,
+                    0,
+                    { weights: extracted.weights, priorYawDeg }
+                  );
+                  if (isReliableSkylineMatch(match, false)) {
+                    vp.calibration.startYawDeg = match.startYawDeg;
+                    vp.calibration.basePitchDeg = match.basePitchDeg;
+                    vp.calibration.calibratedBy = 'skyline';
+                  }
+                }
                 autoAlignedIdsRef.current.add(vp.id);
               }
             }
@@ -1350,19 +1368,33 @@ export default function App() {
         : aspectRatio;
     const priorYawDeg = calBy === 'exif-compass' ? activeViewpoint.calibration.startYawDeg : undefined;
 
+    const poseBase = { hfovDeg: activeViewpoint.calibration.hfovDeg, aspectRatio: vpAspect };
+
     if (activeViewpoint.source === 'video') {
       const samples = videoSkylinesRef.current.get(vpId);
       if (!activeViewpoint.motionTracked || !samples || samples.length === 0) return;
 
       autoAlignedIdsRef.current.add(vpId);
-      const match = matchMultiFrameVideoSkyline(
-        samples,
-        horizonProfile,
-        { hfovDeg: activeViewpoint.calibration.hfovDeg, aspectRatio: vpAspect },
-        { priorYawDeg }
+      const clearSamples = samples.filter(
+        (s) => !s.quality || assessSkylineForAutoAlign({ quality: s.quality }, poseBase).hasClearSkyline
       );
+      if (clearSamples.length < 2) {
+        queueMicrotask(() => {
+          setStatusMessage('No clear mountain skyline in video — kept existing compass direction.');
+        });
+        return;
+      }
+      const match = matchMultiFrameVideoSkyline(clearSamples, horizonProfile, poseBase, {
+        priorYawDeg,
+      });
       queueMicrotask(() => {
         setLastSkylineResult(match);
+        if (!isReliableSkylineMatch(match, true)) {
+          setStatusMessage(
+            `Skipped skyline auto-align (low confidence ${Math.round(match.confidence * 100)}%) — kept current direction.`
+          );
+          return;
+        }
         handleUpdateCalibration(vpId, {
           startYawDeg: match.startYawDeg,
           basePitchDeg: match.basePitchDeg,
@@ -1381,17 +1413,30 @@ export default function App() {
       let cancelled = false;
       void captureImageDataFromUrl(activeViewpoint.imageUrl, 360).then((imgData) => {
         if (cancelled || !imgData) return;
-        const { skylineNormY, weights } = extractSkylineWithWeights(imgData, 112);
+        const extracted = extractSkylineWithWeights(imgData, 112);
+        const suitability = assessSkylineForAutoAlign(extracted, poseBase);
+        if (!suitability.hasClearSkyline) {
+          setStatusMessage(
+            `No clear mountain skyline (${suitability.reason}) — kept current direction.`
+          );
+          return;
+        }
         const match = matchSkylineToHorizon(
-          skylineNormY,
+          extracted.skylineNormY,
           horizonProfile,
-          { hfovDeg: activeViewpoint.calibration.hfovDeg, aspectRatio: vpAspect },
+          poseBase,
           0,
           0,
-          { weights, priorYawDeg }
+          { weights: extracted.weights, priorYawDeg }
         );
         if (cancelled) return;
         setLastSkylineResult(match);
+        if (!isReliableSkylineMatch(match, false)) {
+          setStatusMessage(
+            `Skyline match uncertain (${Math.round(match.confidence * 100)}% conf) — kept current direction.`
+          );
+          return;
+        }
         handleUpdateCalibration(vpId, {
           startYawDeg: match.startYawDeg,
           basePitchDeg: match.basePitchDeg,
@@ -1421,6 +1466,7 @@ export default function App() {
       activeViewpoint.width > 0 && activeViewpoint.height > 0
         ? activeViewpoint.width / activeViewpoint.height
         : aspectRatio;
+    const poseBase = { hfovDeg: activeViewpoint.calibration.hfovDeg, aspectRatio: vpAspect };
     const priorYawDeg =
       activeViewpoint.calibration.calibratedBy === 'exif-compass'
         ? activeViewpoint.calibration.startYawDeg
@@ -1430,13 +1476,23 @@ export default function App() {
     if (activeViewpoint.source === 'video') {
       const samples = videoSkylinesRef.current.get(activeViewpoint.id);
       if (samples && samples.length >= 2) {
-        const match = matchMultiFrameVideoSkyline(
-          samples,
-          horizonProfile,
-          { hfovDeg: activeViewpoint.calibration.hfovDeg, aspectRatio: vpAspect },
-          { priorYawDeg }
+        const clearSamples = samples.filter(
+          (s) => !s.quality || assessSkylineForAutoAlign({ quality: s.quality }, poseBase).hasClearSkyline
         );
+        if (clearSamples.length < 2) {
+          setStatusMessage('No clear mountain skyline detected in video — kept current direction.');
+          return;
+        }
+        const match = matchMultiFrameVideoSkyline(clearSamples, horizonProfile, poseBase, {
+          priorYawDeg,
+        });
         setLastSkylineResult(match);
+        if (!isReliableSkylineMatch(match, true)) {
+          setStatusMessage(
+            `No confident mountain skyline match (${Math.round(match.confidence * 100)}% conf) — kept current direction.`
+          );
+          return;
+        }
         handleUpdateCalibration(activeViewpoint.id, {
           startYawDeg: match.startYawDeg,
           basePitchDeg: match.basePitchDeg,
@@ -1445,7 +1501,7 @@ export default function App() {
         });
         setShowDemOverlay(true);
         setStatusMessage(
-          `Aligned full video pan (${samples.length} frames · ${Math.round(match.confidence * 100)}% conf · ${match.meanErrorDeg.toFixed(2)}° err · ${match.panRateScale.toFixed(2)}× scale).`
+          `Aligned full video pan (${clearSamples.length} frames · ${Math.round(match.confidence * 100)}% conf · ${match.meanErrorDeg.toFixed(2)}° err · ${match.panRateScale.toFixed(2)}× scale).`
         );
         return;
       }
@@ -1457,20 +1513,34 @@ export default function App() {
       return;
     }
 
-    const { skylineNormY, weights } = extractSkylineWithWeights(img, 112);
+    const extracted = extractSkylineWithWeights(img, 112);
+    const suitability = assessSkylineForAutoAlign(extracted, poseBase);
+    if (!suitability.hasClearSkyline) {
+      setStatusMessage(
+        `No clear mountain skyline detected (${suitability.reason}) — kept current direction.`
+      );
+      return;
+    }
+
     const relYaw = normalizeAngle180(currentPose.yawDeg - activeViewpoint.calibration.startYawDeg);
     const relPitch = currentPose.pitchDeg - activeViewpoint.calibration.basePitchDeg;
 
     const match = matchSkylineToHorizon(
-      skylineNormY,
+      extracted.skylineNormY,
       horizonProfile,
-      { hfovDeg: activeViewpoint.calibration.hfovDeg, aspectRatio: vpAspect },
+      poseBase,
       relYaw,
       relPitch,
-      { weights, priorYawDeg }
+      { weights: extracted.weights, priorYawDeg }
     );
 
     setLastSkylineResult(match);
+    if (!isReliableSkylineMatch(match, false)) {
+      setStatusMessage(
+        `Skyline match uncertain (${Math.round(match.confidence * 100)}% conf, ${match.meanErrorDeg.toFixed(1)}° err) — kept current direction.`
+      );
+      return;
+    }
     handleUpdateCalibration(activeViewpoint.id, {
       startYawDeg: match.startYawDeg,
       basePitchDeg: match.basePitchDeg,

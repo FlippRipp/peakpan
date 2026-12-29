@@ -5,6 +5,7 @@ import {
   normalizeAngle180,
   normalizeAngle360,
 } from './geo';
+import { projectPointOntoProfile } from './trailRouter';
 
 function haversineDistanceM(lat1: number, lon1: number, lat2: number, lon2: number): number {
   const toRad = Math.PI / 180;
@@ -484,10 +485,42 @@ export function buildReplayTimeline(
   const vpById = new Map<string, Viewpoint>();
   for (const vp of viewpoints) vpById.set(vp.id, vp);
 
+  const rawMarkers = hikeRoute.stats.stopMarkers;
+  const profileForSnap = hikeRoute.stats.profile;
+  const profileEndM =
+    profileForSnap.length > 0 ? profileForSnap[profileForSnap.length - 1].distM : 0;
+
+  // Guarantee every media stop opens at the exact closest location along the trail polyline
+  // (monotonically ordered so out-and-backs pick the right pass and saved hikes stay aligned too!)
   const stopItems: ReplayStopItem[] = [];
-  for (const marker of hikeRoute.stats.stopMarkers) {
+  let minProjectedDistM = 0;
+  for (let mIdx = 0; mIdx < rawMarkers.length; mIdx++) {
+    const marker = rawMarkers[mIdx];
     const vp = vpById.get(marker.viewpointId);
     if (!vp) continue;
+
+    let exactDistM = Math.max(minProjectedDistM, marker.distM);
+    if (profileForSnap.length >= 2) {
+      const prevRough = mIdx > 0 ? rawMarkers[mIdx - 1].distM : 0;
+      const nextRough =
+        mIdx < rawMarkers.length - 1 ? rawMarkers[mIdx + 1].distM : profileEndM;
+      const searchLo =
+        mIdx === 0 ? 0 : Math.max(minProjectedDistM, Math.min(marker.distM - 80, prevRough));
+      const searchHi =
+        mIdx === rawMarkers.length - 1
+          ? profileEndM
+          : Math.min(profileEndM, Math.max(marker.distM + 80, nextRough));
+      const proj = projectPointOntoProfile(
+        profileForSnap,
+        marker.lat,
+        marker.lon,
+        searchLo,
+        Math.max(searchLo, searchHi)
+      );
+      exactDistM = Math.max(minProjectedDistM, proj.distM);
+    }
+    minProjectedDistM = exactDistM;
+
     const aspect = vp.width > 0 && vp.height > 0 ? vp.width / vp.height : 16 / 9;
     const startYawDeg = normalizeAngle360(vp.calibration.startYawDeg);
     const startPitchDeg = vp.calibration.basePitchDeg;
@@ -511,7 +544,7 @@ export function buildReplayTimeline(
     stopItems.push({
       viewpoint: vp,
       stopNumber: marker.stopNumber,
-      distM: marker.distM,
+      distM: exactDistM,
       altM: marker.altM,
       lat: marker.lat,
       lon: marker.lon,
@@ -1116,10 +1149,17 @@ export function evaluateReplayFrame(
     const altSweep = lerp(ENTRY_PRE_DIVE, 1, hermiteSmoothEnd(u, 0.72));
     camera = blendChaseAndStopCamera(sample, toCam, yawSweep, diveSweep, altSweep);
 
-    // Light up the directional FOV orientation cone as we swoop in, softening right at eye level
+    // Light up the directional FOV orientation cone as we swoop in, softening cleanly as media dissolves over it
+    const fadeInDurSec = Math.min(1.25, segSpan * 0.54);
+    const fadeInStartU = Math.max(0.42, 1 - fadeInDurSec / segSpan);
+    const entryMediaFade =
+      u > fadeInStartU
+        ? easeInOutCubic(clamp01((u - fadeInStartU) / Math.max(0.05, 1 - fadeInStartU)))
+        : 0;
+
     const coneIn = easeOutCubic(clamp01((u - 0.08) / 0.34));
-    const coneOut = 1 - easeInOutCubic(clamp01((u - 0.72) / 0.26));
-    const coneAlpha = coneIn * Math.max(0.25, coneOut);
+    const coneOut = 1 - easeInOutCubic(clamp01((u - fadeInStartU) / Math.max(0.1, 1 - fadeInStartU)));
+    const coneAlpha = coneIn * Math.max(0.18, coneOut);
     fovCone = {
       visible: coneAlpha > 0.01,
       lat: entry.lat,
@@ -1131,8 +1171,20 @@ export function evaluateReplayFrame(
       isExitCone: false,
     };
 
+    if (entryMediaFade > 0.002) {
+      media = {
+        activeStop: entry,
+        prevStop: null,
+        opacity: entryMediaFade,
+        crossfadeAlpha: 1,
+        stopElapsedSec: 0,
+        stopDurationSec: entry.mediaDurationSec,
+        kenBurnsScale: 1.0,
+      };
+    }
+
     beaconVisible = u < 0.72;
-    hudOpacity = 1 - easeInOutCubic(clamp01((u - 0.52) / 0.38));
+    hudOpacity = 1 - easeInOutCubic(clamp01((u - 0.22) / Math.max(0.18, fadeInStartU - 0.22)));
     activeStopNumber = entry.stopNumber;
   } else if (seg.kind === 'media' && cluster) {
     const idx = seg.stopIndexInCluster ?? 0;
@@ -1140,8 +1192,12 @@ export function evaluateReplayFrame(
     const prevStop = idx > 0 ? cluster.stops[idx - 1] : null;
     const isLastInCluster = idx === cluster.stops.length - 1;
     const stopElapsedSec = Math.max(0, timeSec - seg.startSec);
-    const fadeInDur = Math.min(0.65, stop.mediaDurationSec * 0.28);
-    const fadeAlpha = easeInOutCubic(clamp01(stopElapsedSec / fadeInDur));
+    // First stop already finished dissolving in at the end of zoom-in; subsequent cluster stops
+    // crossfade directly over prevStop with zero dip to black (~0.95s smooth dissolve).
+    const crossfadeDur = Math.min(0.95, stop.mediaDurationSec * 0.34);
+    const crossfadeAlpha = prevStop
+      ? easeInOutCubic(clamp01(stopElapsedSec / Math.max(0.1, crossfadeDur)))
+      : 1;
 
     traveledDistM = cluster.distM;
     hudOpacity = 0;
@@ -1150,7 +1206,7 @@ export function evaluateReplayFrame(
 
     // Behind the opaque media, silently rotate the 3D virtual camera in-place to the video's
     // exact ending position & ending orientation (endYawDeg, endPitchDeg) so zoom-out starts there!
-    const alignedToExit = isLastInCluster && stopElapsedSec >= fadeInDur + 0.08;
+    const alignedToExit = isLastInCluster && stopElapsedSec >= 0.12;
     const bgStop = alignedToExit ? cluster.exitStop : cluster.entryStop;
     const bgYaw = alignedToExit ? bgStop.endYawDeg : bgStop.startYawDeg;
     const bgPitch = alignedToExit ? bgStop.endPitchDeg : bgStop.startPitchDeg;
@@ -1180,9 +1236,9 @@ export function evaluateReplayFrame(
 
     media = {
       activeStop: stop,
-      prevStop: prevStop && fadeAlpha < 0.99 ? prevStop : null,
-      opacity: prevStop ? 1 : fadeAlpha,
-      crossfadeAlpha: prevStop ? fadeAlpha : 1,
+      prevStop: prevStop && crossfadeAlpha < 0.995 ? prevStop : null,
+      opacity: 1,
+      crossfadeAlpha,
       stopElapsedSec,
       stopDurationSec: stop.mediaDurationSec,
       kenBurnsScale,
@@ -1210,18 +1266,18 @@ export function evaluateReplayFrame(
     const nextRail = plan.legRails[seg.clusterIndex + 1] ?? plan.samples;
     const sample = samplePathAtDistance(nextRail, traveledDistM);
 
-    // Phase A: dissolve media cleanly (~0.62s max) revealing the exact 3D end orientation
-    const mediaFadeEndU = Math.min(0.32, 0.65 / segSpan);
-    const mediaFadeOut = 1 - easeInOutCubic(clamp01(u / mediaFadeEndU));
+    // Unhurried smooth dissolve out (~1.15s) overlapping the beginning of the 3D pull-back
+    const mediaFadeEndU = Math.min(0.56, 1.15 / segSpan);
+    const mediaFadeOut = 1 - easeInOutCubic(clamp01(u / Math.max(0.05, mediaFadeEndU)));
 
     if (isLastCluster) {
       const nextCam = lerpCamera(fromCam, plan.overviewCamera, 0.38);
       const camProgress = easeInOutSine(clamp01((u - 0.14) / 0.86));
       camera = lerpCamera(fromCam, nextCam, camProgress);
     } else {
-      // Phase B: lift out AND orbit around the stop so full aerial altitude & trail alignment
+      // Lift out AND orbit around the stop so full aerial altitude & trail alignment
       // complete cleanly by u = 0.88 (giving the gimbal spring time to settle at full height!)
-      const liftStartU = 0.1;
+      const liftStartU = 0.14;
       const yawEndU = Math.max(0.76, Math.min(0.88, rollOutStartU + 0.02));
       const yawDone = easeInOutSine(clamp01((u - liftStartU) / Math.max(0.2, yawEndU - liftStartU)));
       const diveDone = easeInOutSine(clamp01((u - liftStartU) / (0.88 - liftStartU)));
@@ -1240,7 +1296,7 @@ export function evaluateReplayFrame(
       isExitCone: exit.viewpoint.source === 'video',
     };
 
-    if (mediaFadeOut > 0.01) {
+    if (mediaFadeOut > 0.002) {
       media = {
         activeStop: exit,
         prevStop: null,
@@ -1252,8 +1308,8 @@ export function evaluateReplayFrame(
       };
     }
 
-    hudOpacity = isLastCluster ? 0 : easeOutCubic(clamp01((u - 0.36) / 0.42));
-    beaconVisible = u > 0.34;
+    hudOpacity = isLastCluster ? 0 : easeOutCubic(clamp01((u - mediaFadeEndU * 0.82) / 0.36));
+    beaconVisible = u > mediaFadeEndU * 0.65;
     activeStopNumber = exit.stopNumber;
   } else if (seg.kind === 'finale') {
     traveledDistM = plan.totalDistanceM;

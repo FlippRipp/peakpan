@@ -271,13 +271,14 @@ export async function trackVideoPanMotion(
       });
 
       if (i % skylineStride === 0 || i === sampleCount - 1) {
-        const { skylineNormY, weights } = extractSkylineWithWeights(frame, 64);
+        const { skylineNormY, weights, quality } = extractSkylineWithWeights(frame, 64);
         sampledSkylines.push({
           timeSec: t,
           deltaYawDeg: dYaw,
           deltaPitchDeg: dPitch,
           skylineNormY,
           weights,
+          quality,
         });
       }
 

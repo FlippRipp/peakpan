@@ -18,6 +18,8 @@ import {
 import { checkLineOfSight, computeHorizonProfile, createGranCanariaSyntheticDem } from '../dem';
 import { estimateFrameShift } from '../motionTracker';
 import {
+  assessSkylineForAutoAlign,
+  extractSkylineWithWeights,
   matchMultiFrameVideoSkyline,
   matchSkylineToHorizon,
   sampleHorizonElevation,
@@ -25,6 +27,7 @@ import {
 import {
   compareViewpointsChronologically,
   createGranCanariaDemoTrailGraph,
+  projectPointOntoProfile,
   reconstructHikeRoute,
 } from '../trailRouter';
 import { buildReplayTimeline, evaluateReplayFrame } from '../replayTimeline';
@@ -904,6 +907,147 @@ describe('DEM horizon synthesis, line-of-sight, skyline matcher & trail router',
       Math.cos((fPreOrbitEnd.beacon.lat * Math.PI) / 180);
     const eyeToTrailBearing = ((Math.atan2(dLon, dLat) * 180) / Math.PI + 360) % 360;
     expect(angleDiff(fPreOrbitEnd.camera.bearing, eyeToTrailBearing)).toBeLessThan(20);
+  });
+
+  it('opens every media stop at the exact closest trail point even when saved stopMarkers have shifted distM', () => {
+    const dem = createGranCanariaSyntheticDem();
+    const graph = createGranCanariaDemoTrailGraph();
+    const stops = GRAN_CANARIA_DEMO_VIEWPOINTS;
+    const route = reconstructHikeRoute(stops, graph, dem, { snapToTrails: true });
+
+    // Deliberately perturb intermediate stopMarker distM by +350m (simulating old scale3D drift)
+    const driftedRoute = {
+      ...route,
+      stats: {
+        ...route.stats,
+        stopMarkers: route.stats.stopMarkers.map((m, idx) =>
+          idx === 1 ? { ...m, distM: m.distM + 350 } : m
+        ),
+      },
+    };
+
+    const plan = buildReplayTimeline(stops, driftedRoute);
+    const stop1 = plan.clusters[1];
+    const proj = projectPointOntoProfile(
+      route.stats.profile,
+      stop1.lat,
+      stop1.lon,
+      0,
+      route.stats.totalDistanceM
+    );
+
+    // Replay cluster distM snaps right back to the exact closest location on the trail profile!
+    expect(Math.abs(stop1.distM - proj.distM)).toBeLessThan(5);
+  });
+
+  it('accepts clear mountain skylines and rejects ground close-ups, flat horizons, and fog', () => {
+    const w = 180;
+    const h = 120;
+    const makeImg = (fillFn: (x: number, y: number) => [number, number, number]): ImageData => {
+      const data = new Uint8ClampedArray(w * h * 4);
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const [r, g, b] = fillFn(x, y);
+          const idx = (y * w + x) * 4;
+          data[idx] = r;
+          data[idx + 1] = g;
+          data[idx + 2] = b;
+          data[idx + 3] = 255;
+        }
+      }
+      return { width: w, height: h, data, colorSpace: 'srgb' } as ImageData;
+    };
+
+    const pose = { hfovDeg: 66, aspectRatio: w / h };
+
+    // 1. Clear blue sky above distinct mountain peaks -> ACCEPTED
+    const clearMountain = makeImg((x, y) => {
+      const ridgeY = 46 - 16 * Math.exp(-Math.pow((x - 58) / 22, 2)) - 14 * Math.exp(-Math.pow((x - 132) / 18, 2));
+      return y < ridgeY ? [130, 178, 238] : [78, 68, 56];
+    });
+    const clearRes = assessSkylineForAutoAlign(extractSkylineWithWeights(clearMountain, 96), pose);
+    expect(clearRes.hasClearSkyline).toBe(true);
+
+    // 2. Ground / rocky trail photo (no sky) -> REJECTED
+    const groundOnly = makeImg((x, y) => {
+      const grain = ((x * 37 + y * 17) % 25) - 12;
+      return [110 + grain, 95 + grain, 78 + grain];
+    });
+    const groundRes = assessSkylineForAutoAlign(extractSkylineWithWeights(groundOnly, 96), pose);
+    expect(groundRes.hasClearSkyline).toBe(false);
+
+    // 3. Flat ocean/cloud horizon with zero mountain relief -> REJECTED
+    const flatHorizon = makeImg((_x, y) => (y < 52 ? [135, 182, 240] : [52, 74, 96]));
+    const flatRes = assessSkylineForAutoAlign(extractSkylineWithWeights(flatHorizon, 96), pose);
+    expect(flatRes.hasClearSkyline).toBe(false);
+
+    // 4. Uniform dense fog -> REJECTED
+    const fog = makeImg((_x, y) => {
+      const v = Math.round(205 - y * 0.12);
+      return [v, v, v + 3];
+    });
+    const fogRes = assessSkylineForAutoAlign(extractSkylineWithWeights(fog, 96), pose);
+    expect(fogRes.hasClearSkyline).toBe(false);
+  });
+
+  it('fades first media in during zoom-in aligning, crossfades cluster media directly without dipping to black, and fades out smoothly', () => {
+    const dem = createGranCanariaSyntheticDem();
+    const graph = createGranCanariaDemoTrailGraph();
+    const base = GRAN_CANARIA_DEMO_VIEWPOINTS;
+
+    const s1: Viewpoint = {
+      ...base[0],
+      id: 'fade-1',
+      source: 'photo',
+      durationSec: 1,
+      recordedAt: '2026-12-27T11:00:00Z',
+    };
+    const s2: Viewpoint = {
+      ...base[0],
+      id: 'fade-2',
+      source: 'photo',
+      durationSec: 1,
+      location: { lat: base[0].location.lat + 0.00004, lon: base[0].location.lon, alt: base[0].location.alt },
+      recordedAt: '2026-12-27T11:01:00Z',
+    };
+    const s3: Viewpoint = {
+      ...base[1],
+      id: 'fade-3',
+      source: 'photo',
+      durationSec: 1,
+      recordedAt: '2026-12-27T11:40:00Z',
+    };
+
+    const route = reconstructHikeRoute([s1, s2, s3], graph, dem, { snapToTrails: true });
+    const plan = buildReplayTimeline([s1, s2, s3], route);
+
+    // 1. Fade-in starts during the aligning portion of zoom-in and finishes at opacity 1 right as alignment completes
+    const zoomIn0 = plan.segments.find((s) => s.id === 'zoom-in-0')!;
+    const fZoomInEarly = evaluateReplayFrame(plan, zoomIn0.startSec + 0.2);
+    const fZoomInLateAlign = evaluateReplayFrame(plan, zoomIn0.endSec - 0.35);
+    const media00 = plan.segments.find((s) => s.id === 'media-0-0')!;
+    const fMediaStart = evaluateReplayFrame(plan, media00.startSec + 0.01);
+
+    expect(fZoomInEarly.media.opacity).toBe(0);
+    expect(fZoomInLateAlign.media.activeStop?.viewpoint.id).toBe('fade-1');
+    expect(fZoomInLateAlign.media.opacity).toBeGreaterThan(0.15);
+    expect(fZoomInLateAlign.media.opacity).toBeLessThan(0.98);
+    expect(fMediaStart.media.opacity).toBe(1);
+
+    // 2. Direct crossfade between s1 and s2 keeps overall layer opacity at 1 (zero fade-to-black) while crossfadeAlpha glides 0 -> 1
+    const media01 = plan.segments.find((s) => s.id === 'media-0-1')!;
+    const fMidCrossfade = evaluateReplayFrame(plan, media01.startSec + 0.45);
+    expect(fMidCrossfade.media.opacity).toBe(1);
+    expect(fMidCrossfade.media.prevStop?.viewpoint.id).toBe('fade-1');
+    expect(fMidCrossfade.media.activeStop?.viewpoint.id).toBe('fade-2');
+    expect(fMidCrossfade.media.crossfadeAlpha).toBeGreaterThan(0.2);
+    expect(fMidCrossfade.media.crossfadeAlpha).toBeLessThan(0.85);
+
+    // 3. Fade-out during zoom-out lasts ~1s (still smoothly dissolving at +0.65s instead of already gone!)
+    const zoomOut0 = plan.segments.find((s) => s.id === 'zoom-out-0')!;
+    const fFadeOutMid = evaluateReplayFrame(plan, zoomOut0.startSec + 0.65);
+    expect(fFadeOutMid.media.opacity).toBeGreaterThan(0.15);
+    expect(fFadeOutMid.media.opacity).toBeLessThan(0.85);
   });
 });
 

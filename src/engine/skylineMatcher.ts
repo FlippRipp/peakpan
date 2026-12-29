@@ -4,9 +4,26 @@ import { normalizeAngle180, normalizeAngle360 } from './geo';
 const DEG2RAD = Math.PI / 180;
 const RAD2DEG = 180 / Math.PI;
 
+export interface SkylineQuality {
+  validSkyFraction: number;
+  inFrameFraction: number;
+  meanBoundaryContrast: number;
+  skylineSpanNormY: number;
+  skylineStdNormY: number;
+  jaggednessRatio: number;
+}
+
 export interface ExtractedSkyline {
   skylineNormY: Float32Array;
   weights: Float32Array;
+  quality: SkylineQuality;
+}
+
+export interface SkylineSuitability {
+  hasClearSkyline: boolean;
+  reason: string;
+  reliefRangeDeg: number;
+  reliefStdDeg: number;
 }
 
 export interface SkylineMatchOptions {
@@ -21,10 +38,88 @@ export interface VideoSkylineSample {
   deltaPitchDeg: number;
   skylineNormY: Float32Array;
   weights: Float32Array;
+  quality?: SkylineQuality;
 }
 
 export interface MultiFrameSkylineMatchResult extends SkylineMatchResult {
   panRateScale: number;
+}
+
+/**
+ * Evaluates whether an extracted skyline represents a genuine, matchable mountain ridge
+ * against open sky (rather than ground/trail close-ups, dense trees, fog, or flat horizon).
+ */
+export function assessSkylineForAutoAlign(
+  extracted: Pick<ExtractedSkyline, 'quality'>,
+  pose: Pick<CameraPose, 'hfovDeg' | 'aspectRatio'>
+): SkylineSuitability {
+  const q = extracted.quality;
+  const tanHalfHfov = Math.tan((Math.max(12, Math.min(120, pose.hfovDeg)) * 0.5) * DEG2RAD);
+  const vfovDeg = 2 * Math.atan(tanHalfHfov / Math.max(pose.aspectRatio, 0.25)) * RAD2DEG;
+  const reliefRangeDeg = q.skylineSpanNormY * vfovDeg;
+  const reliefStdDeg = q.skylineStdNormY * vfovDeg;
+
+  if (q.inFrameFraction < 0.48) {
+    return {
+      hasClearSkyline: false,
+      reason: 'skyline hugs frame edge or sky is occluded',
+      reliefRangeDeg,
+      reliefStdDeg,
+    };
+  }
+  if (q.validSkyFraction < 0.42) {
+    return {
+      hasClearSkyline: false,
+      reason: 'no clear open sky above mountain terrain',
+      reliefRangeDeg,
+      reliefStdDeg,
+    };
+  }
+  if (q.meanBoundaryContrast < 0.24) {
+    return {
+      hasClearSkyline: false,
+      reason: 'weak sky-to-ridge contrast (haze, fog, or uniform texture)',
+      reliefRangeDeg,
+      reliefStdDeg,
+    };
+  }
+  if (reliefRangeDeg < 2.2 && reliefStdDeg < 0.72) {
+    return {
+      hasClearSkyline: false,
+      reason: 'horizon is too flat (no distinct mountain peaks)',
+      reliefRangeDeg,
+      reliefStdDeg,
+    };
+  }
+  if (q.jaggednessRatio > 0.26) {
+    return {
+      hasClearSkyline: false,
+      reason: 'noisy foreground foliage/rock edge instead of distant ridge',
+      reliefRangeDeg,
+      reliefStdDeg,
+    };
+  }
+  return {
+    hasClearSkyline: true,
+    reason: 'clear mountain skyline detected',
+    reliefRangeDeg,
+    reliefStdDeg,
+  };
+}
+
+/**
+ * Checks whether a DEM skyline match actually locked with enough confidence & low angular
+ * residual to safely override EXIF compass / default camera direction.
+ */
+export function isReliableSkylineMatch(
+  match: Pick<SkylineMatchResult, 'confidence' | 'meanErrorDeg'>,
+  isMultiFrameVideo = false
+): boolean {
+  if (!Number.isFinite(match.confidence) || !Number.isFinite(match.meanErrorDeg)) return false;
+  if (isMultiFrameVideo) {
+    return match.confidence >= 0.5 && match.meanErrorDeg <= 2.6;
+  }
+  return match.confidence >= 0.56 && match.meanErrorDeg <= 2.3;
 }
 
 /**
@@ -117,6 +212,8 @@ export function extractSkylineWithWeights(
 
   // 3. Score every (col, row) pixel as a candidate sky-to-mountain skyline boundary
   const scores = new Float32Array(columns * rows);
+  const boundaryContrast = new Float32Array(columns * rows);
+  const skyProbGrid = new Float32Array(columns * rows);
   const colSkyTop = new Float32Array(columns);
   const luma = new Float32Array(rows);
   const skyProb = new Float32Array(rows);
@@ -126,6 +223,7 @@ export function extractSkylineWithWeights(
     const x = Math.min(width - 1, Math.floor(((c + 0.5) / columns) * width));
     const xl = Math.max(0, x - 2);
     const xr = Math.min(width - 1, x + 2);
+    const colBase = c * rows;
 
     let colEnv = skyL0;
     for (let r = 0; r < rows; r++) {
@@ -172,7 +270,9 @@ export function extractSkylineWithWeights(
         p = 0.55 - Math.max(0, darkDrop - 0.045) * 5.0 - dSky * 0.9 - tex * 3.0;
       }
 
-      skyProb[r] = Math.max(-1, Math.min(1, p));
+      const clampedP = Math.max(-1, Math.min(1, p));
+      skyProb[r] = clampedP;
+      skyProbGrid[colBase + r] = clampedP;
     }
 
     const topCount = Math.min(10, rows);
@@ -186,7 +286,6 @@ export function extractSkylineWithWeights(
     }
     const totalSky = prefSky[rows];
 
-    const colBase = c * rows;
     for (let r = 3; r < rows - 3; r++) {
       // Exact Otsu-style sky-above / terrain-below log-likelihood split
       const seg = (2 * prefSky[r] - totalSky) / rows;
@@ -195,6 +294,7 @@ export function extractSkylineWithWeights(
       const drop = Math.max(-0.25, locAbove - locBelow);
       const lumDrop = Math.max(-0.1, (luma[r - 2] + luma[r - 1] - luma[r + 1] - luma[r + 2]) * 0.5);
       scores[colBase + r] = seg * 3.4 + drop * 1.15 + lumDrop * 1.45;
+      boundaryContrast[colBase + r] = Math.max(0, drop) * 0.65 + Math.max(0, lumDrop) * 1.1;
     }
   }
 
@@ -230,7 +330,7 @@ export function extractSkylineWithWeights(
     }
   }
 
-  // 5. Backtrack optimal skyline curve + assign per-column reliability weights
+  // 5. Backtrack optimal skyline curve + assign per-column reliability weights & quality metrics
   let bestEndRow = 0;
   let bestEndVal = -Infinity;
   const lastBase = (columns - 1) * rows;
@@ -243,8 +343,10 @@ export function extractSkylineWithWeights(
 
   const skylineNormY = new Float32Array(columns);
   const weights = new Float32Array(columns);
+  const chosenRows = new Int16Array(columns);
   let curR = bestEndRow;
   for (let c = columns - 1; c >= 0; c--) {
+    chosenRows[c] = curR;
     const ny = (minY + curR) / height;
     skylineNormY[c] = ny;
     let w = 1.0;
@@ -255,7 +357,78 @@ export function extractSkylineWithWeights(
     curR = back[c * rows + curR];
   }
 
-  return { skylineNormY, weights };
+  // 6. Measure skyline clarity (open sky over terrain, boundary contrast, vertical relief, smoothness)
+  let inFrameCount = 0;
+  let validSkyCount = 0;
+  let contrastSum = 0;
+  const validNy: number[] = [];
+
+  for (let c = 0; c < columns; c++) {
+    const r = chosenRows[c];
+    const ny = skylineNormY[c];
+    const isInterior = ny >= 0.06 && ny <= 0.84 && colSkyTop[c] >= -0.05;
+    if (!isInterior) continue;
+    inFrameCount++;
+
+    const colBase = c * rows;
+    const aboveEnd = Math.max(1, r - 2);
+    let aboveSum = 0;
+    for (let rr = 0; rr < aboveEnd; rr++) aboveSum += skyProbGrid[colBase + rr];
+    const aboveMean = aboveSum / aboveEnd;
+
+    const belowStart = Math.min(rows - 1, r + 2);
+    const belowEnd = Math.min(rows, r + 26);
+    let belowSum = 0;
+    const belowCnt = Math.max(1, belowEnd - belowStart);
+    for (let rr = belowStart; rr < belowEnd; rr++) belowSum += skyProbGrid[colBase + rr];
+    const belowMean = belowSum / belowCnt;
+
+    if (aboveMean >= 0.2 && belowMean <= 0.08 && aboveMean - belowMean >= 0.26) {
+      validSkyCount++;
+      contrastSum += boundaryContrast[colBase + r];
+      validNy.push(ny);
+    }
+  }
+
+  let skylineSpanNormY = 0;
+  let skylineStdNormY = 0;
+  let jaggednessRatio = 0;
+
+  if (validNy.length >= 6) {
+    const sortedNy = [...validNy].sort((a, b) => a - b);
+    const p05 = sortedNy[Math.floor(sortedNy.length * 0.05)];
+    const p95 = sortedNy[Math.min(sortedNy.length - 1, Math.floor(sortedNy.length * 0.95))];
+    skylineSpanNormY = Math.max(0, p95 - p05);
+
+    let meanNy = 0;
+    for (const v of validNy) meanNy += v;
+    meanNy /= validNy.length;
+    let varNy = 0;
+    for (const v of validNy) varNy += (v - meanNy) * (v - meanNy);
+    skylineStdNormY = Math.sqrt(varNy / validNy.length);
+
+    let stepSum = 0;
+    let stepCnt = 0;
+    for (let c = 1; c < columns; c++) {
+      if (weights[c] >= 0.5 && weights[c - 1] >= 0.5) {
+        stepSum += Math.abs(skylineNormY[c] - skylineNormY[c - 1]);
+        stepCnt++;
+      }
+    }
+    const meanStep = stepCnt > 0 ? stepSum / stepCnt : 0;
+    jaggednessRatio = skylineSpanNormY > 1e-4 ? meanStep / skylineSpanNormY : 1;
+  }
+
+  const quality: SkylineQuality = {
+    validSkyFraction: validSkyCount / Math.max(1, columns),
+    inFrameFraction: inFrameCount / Math.max(1, columns),
+    meanBoundaryContrast: validSkyCount > 0 ? contrastSum / validSkyCount : 0,
+    skylineSpanNormY,
+    skylineStdNormY,
+    jaggednessRatio,
+  };
+
+  return { skylineNormY, weights, quality };
 }
 
 /**
