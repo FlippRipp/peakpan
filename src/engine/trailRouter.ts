@@ -452,6 +452,84 @@ export function compareViewpointsChronologically(a: Viewpoint, b: Viewpoint): nu
 }
 
 /**
+ * Removes short dead-end backtrack spurs / cluster jitter micro-loops (`<= maxRoundTripM` total
+ * excursion) from a reconstructed trail polyline while preserving genuine out-and-back hikes
+ * (by expanding outward to the maximal out-and-back stem before checking the threshold).
+ */
+function pruneShortBacktrackSpurs(
+  path: Array<{ lat: number; lon: number }>,
+  stopIndices: number[],
+  maxRoundTripM = 160
+): { path: Array<{ lat: number; lon: number }>; stopIndices: number[] } {
+  if (path.length < 3) return { path, stopIndices };
+
+  const pts = [...path];
+  const sIdx = [...stopIndices];
+  const sameCoord = (a: { lat: number; lon: number }, b: { lat: number; lon: number }) =>
+    haversineDistanceM(a.lat, a.lon, b.lat, b.lon) <= 0.75;
+
+  let totalLenM = 0;
+  for (let i = 1; i < pts.length; i++) {
+    totalLenM += haversineDistanceM(pts[i - 1].lat, pts[i - 1].lon, pts[i].lat, pts[i].lon);
+  }
+
+  let changed = true;
+  let guard = 0;
+  while (changed && guard < 200) {
+    changed = false;
+    guard++;
+
+    for (let i = 0; i < pts.length - 2; i++) {
+      let loopDistM = 0;
+      let matchJ = -1;
+      let matchLoopDistM = 0;
+
+      for (let j = i + 1; j < pts.length; j++) {
+        loopDistM += haversineDistanceM(pts[j - 1].lat, pts[j - 1].lon, pts[j].lat, pts[j].lon);
+        if (loopDistM > maxRoundTripM) break;
+        if (j >= i + 2 && sameCoord(pts[i], pts[j])) {
+          matchJ = j;
+          matchLoopDistM = loopDistM;
+        }
+      }
+
+      if (matchJ < 0) continue;
+
+      // Expand outward along any shared out-and-back stem so we never nibble the tip of a real
+      // >80m one-way out-and-back hike!
+      let lo = i;
+      let hi = matchJ;
+      let maximalDistM = matchLoopDistM;
+      while (lo > 0 && hi < pts.length - 1 && sameCoord(pts[lo - 1], pts[hi + 1])) {
+        maximalDistM +=
+          haversineDistanceM(pts[lo - 1].lat, pts[lo - 1].lon, pts[lo].lat, pts[lo].lon) +
+          haversineDistanceM(pts[hi].lat, pts[hi].lon, pts[hi + 1].lat, pts[hi + 1].lon);
+        lo--;
+        hi++;
+      }
+
+      // Prune only short dead-end side-spurs / micro-loops while keeping the main hike intact
+      if (maximalDistM <= maxRoundTripM && totalLenM - maximalDistM >= 80) {
+        const removed = hi - lo;
+        pts.splice(lo + 1, removed);
+        for (let s = 0; s < sIdx.length; s++) {
+          if (sIdx[s] > lo && sIdx[s] <= hi) {
+            sIdx[s] = lo;
+          } else if (sIdx[s] > hi) {
+            sIdx[s] -= removed;
+          }
+        }
+        totalLenM = Math.max(0, totalLenM - maximalDistM);
+        changed = true;
+        break;
+      }
+    }
+  }
+
+  return { path: pts, stopIndices: sIdx };
+}
+
+/**
  * Reconstructs the most likely walked hiking route connecting all photo/video
  * viewpoints in chronological order using OpenStreetMap (or Gran Canaria Sendero)
  * walking trails, and computes distance + elevation gain/loss + total vertical distance.
@@ -497,40 +575,56 @@ export function reconstructHikeRoute(
   }
 
   const mainComponent = snapToTrails && adj.size > 0 ? findMainComponent(adj) : new Set<string>();
+  const snappedMode: ReconstructedLeg['mode'] = graph.source === 'osm' ? 'osm-trail' : 'gc-sendero';
 
-  const legs: ReconstructedLeg[] = [];
-  const fullPath: Array<{ lat: number; lon: number }> = [];
-  const stopCumulativeDistM: number[] = [];
+  // Pre-snap every stop once to the main trail component so consecutive legs always share exact
+  // continuous anchors and never emit detached off-trail GPS stumps or side-spurs.
+  const stopSnaps = ordered.map((vp) =>
+    snapToTrails && mainComponent.size > 0
+      ? findNearestNode(graph, mainComponent, vp.location.lat, vp.location.lon, maxSnapM)
+      : null
+  );
+  const stopAnchors = ordered.map((vp, idx) => {
+    const snap = stopSnaps[idx];
+    if (snap) {
+      const n = graph.nodes.get(snap.id);
+      if (n) return { lat: n.lat, lon: n.lon };
+    }
+    return { lat: vp.location.lat, lon: vp.location.lon };
+  });
+
+  const rawFullPath: Array<{ lat: number; lon: number }> = [];
+  const rawStopIndices: number[] = [];
+  const legMeta: Array<{ mode: ReconstructedLeg['mode']; trailNames: string[] }> = [];
 
   if (ordered.length > 0) {
-    fullPath.push({ lat: ordered[0].location.lat, lon: ordered[0].location.lon });
-    stopCumulativeDistM.push(0);
+    rawFullPath.push(stopAnchors[0]);
+    rawStopIndices.push(0);
   }
-
-  const stopFullPathIndices: number[] = [];
-  if (ordered.length > 0) {
-    stopFullPathIndices.push(0);
-  }
-
-  let runningPathDist = 0;
 
   for (let i = 0; i < ordered.length - 1; i++) {
     const a = ordered[i];
     const b = ordered[i + 1];
+    const snapA = stopSnaps[i];
+    const snapB = stopSnaps[i + 1];
+    const anchorA = stopAnchors[i];
+    const anchorB = stopAnchors[i + 1];
     const directDist = haversineDistanceM(a.location.lat, a.location.lon, b.location.lat, b.location.lon);
 
-    let legCoords: Array<{ lat: number; lon: number }> = [
-      { lat: a.location.lat, lon: a.location.lon },
-      { lat: b.location.lat, lon: b.location.lon },
-    ];
+    let legCoords: Array<{ lat: number; lon: number }> =
+      haversineDistanceM(anchorA.lat, anchorA.lon, anchorB.lat, anchorB.lon) <= 0.5
+        ? [anchorA]
+        : [anchorA, anchorB];
     let mode: ReconstructedLeg['mode'] = 'direct';
     let trailNames: string[] = [];
 
-    if (snapToTrails && mainComponent.size > 0) {
-      const snapA = findNearestNode(graph, mainComponent, a.location.lat, a.location.lon, maxSnapM);
-      const snapB = findNearestNode(graph, mainComponent, b.location.lat, b.location.lon, maxSnapM);
-
-      if (snapA && snapB) {
+    if (snapA && snapB) {
+      if (snapA.id === snapB.id) {
+        // Consecutive photos near the same trail point stay cleanly anchored on the trail node
+        // instead of falling back to a detached off-trail GPS stump!
+        legCoords = [anchorA];
+        mode = snappedMode;
+      } else {
         const solved = aStarRoute(graph, adj, snapA.id, snapB.id);
         if (solved && solved.nodeIds.length >= 2) {
           const snappedCoords = solved.nodeIds.map((nid) => {
@@ -538,7 +632,7 @@ export function reconstructHikeRoute(
             return { lat: n.lat, lon: n.lon };
           });
 
-          // Verify trail detour is physically plausible (< 3.5x direct distance + 1 km buffer)
+          // Verify trail detour is physically plausible (< 3.5x direct distance + 1.2 km buffer)
           let snappedDist = 0;
           for (let k = 1; k < snappedCoords.length; k++) {
             snappedDist += haversineDistanceM(
@@ -550,39 +644,51 @@ export function reconstructHikeRoute(
           }
 
           if (snappedDist <= Math.max(directDist * 3.5, directDist + 1200)) {
-            const pts: Array<{ lat: number; lon: number }> = [];
-            if (snapA.distM > 25) pts.push({ lat: a.location.lat, lon: a.location.lon });
-            pts.push(...snappedCoords);
-            if (snapB.distM > 25) pts.push({ lat: b.location.lat, lon: b.location.lon });
-            legCoords = pts;
-            mode = graph.source === 'osm' ? 'osm-trail' : 'gc-sendero';
+            // Keep the reconstructed path strictly on the mapped walking trail (no off-trail GPS side-spurs)
+            legCoords = snappedCoords;
+            mode = snappedMode;
             trailNames = solved.trailNames;
           }
         }
       }
     }
 
-    let legDist = 0;
     for (let k = 1; k < legCoords.length; k++) {
-      legDist += haversineDistanceM(
-        legCoords[k - 1].lat,
-        legCoords[k - 1].lon,
-        legCoords[k].lat,
-        legCoords[k].lon
-      );
-      fullPath.push(legCoords[k]);
+      rawFullPath.push(legCoords[k]);
     }
+    rawStopIndices.push(Math.max(0, rawFullPath.length - 1));
+    legMeta.push({ mode, trailNames });
+  }
 
+  // Prune short dead-end backtrack micro-spurs caused by off-trail GPS jitter near junctions
+  const pruned = snapToTrails
+    ? pruneShortBacktrackSpurs(rawFullPath, rawStopIndices, 160)
+    : { path: rawFullPath, stopIndices: rawStopIndices };
+
+  const fullPath = pruned.path;
+  const stopFullPathIndices = pruned.stopIndices;
+
+  // Rebuild continuous legs and cumulative flat distances from the clean pruned fullPath
+  const legs: ReconstructedLeg[] = [];
+  const stopCumulativeDistM: number[] = ordered.length > 0 ? [0] : [];
+  let runningPathDist = 0;
+
+  for (let i = 0; i < ordered.length - 1; i++) {
+    const startIdx = stopFullPathIndices[i] ?? 0;
+    const endIdx = Math.max(startIdx, stopFullPathIndices[i + 1] ?? startIdx);
+    const coords = fullPath.slice(startIdx, endIdx + 1);
+    let legDist = 0;
+    for (let k = 1; k < coords.length; k++) {
+      legDist += haversineDistanceM(coords[k - 1].lat, coords[k - 1].lon, coords[k].lat, coords[k].lon);
+    }
     runningPathDist += legDist;
     stopCumulativeDistM.push(runningPathDist);
-    stopFullPathIndices.push(Math.max(0, fullPath.length - 1));
-
     legs.push({
-      fromViewpointId: a.id,
-      toViewpointId: b.id,
-      mode,
-      trailNames,
-      coords: legCoords,
+      fromViewpointId: ordered[i].id,
+      toViewpointId: ordered[i + 1].id,
+      mode: legMeta[i]?.mode ?? 'direct',
+      trailNames: legMeta[i]?.trailNames ?? [],
+      coords,
       distanceM: legDist,
     });
   }

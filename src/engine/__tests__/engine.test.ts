@@ -1049,6 +1049,84 @@ describe('DEM horizon synthesis, line-of-sight, skyline matcher & trail router',
     expect(fFadeOutMid.media.opacity).toBeGreaterThan(0.15);
     expect(fFadeOutMid.media.opacity).toBeLessThan(0.85);
   });
+
+  it('eliminates off-trail GPS stumps, same-node cluster scribbles, and short dead-end side-spurs while preserving real out-and-back hikes', () => {
+    const dem = createGranCanariaSyntheticDem();
+    const base = GRAN_CANARIA_DEMO_VIEWPOINTS[0];
+
+    // Build a synthetic trail graph with:
+    // - Main trail: n0 -> n1 -> n2 -> n3 -> n4 (eastward, ~120 m per step)
+    // - Short 40 m dead-end side twig at n2: n2 -> spur1 (should be pruned if GPS drifts onto it)
+    // - Long 240 m out-and-back summit branch at n3: n3 -> peakMid -> peakTop (must be preserved!)
+    const nodes = new Map([
+      ['n0', { id: 'n0', lat: 27.97, lon: -15.61 }],
+      ['n1', { id: 'n1', lat: 27.97, lon: -15.6088 }],
+      ['n2', { id: 'n2', lat: 27.97, lon: -15.6076 }],
+      ['n3', { id: 'n3', lat: 27.97, lon: -15.6064 }],
+      ['n4', { id: 'n4', lat: 27.97, lon: -15.6052 }],
+      ['spur1', { id: 'spur1', lat: 27.97036, lon: -15.6076 }], // ~40m north dead-end twig
+      ['peakMid', { id: 'peakMid', lat: 27.9711, lon: -15.6064 }], // ~122m north
+      ['peakTop', { id: 'peakTop', lat: 27.9722, lon: -15.6064 }], // ~244m north
+    ]);
+    const edges = [
+      { from: 'n0', to: 'n1', highway: 'path', name: 'Main Trail' },
+      { from: 'n1', to: 'n2', highway: 'path', name: 'Main Trail' },
+      { from: 'n2', to: 'n3', highway: 'path', name: 'Main Trail' },
+      { from: 'n3', to: 'n4', highway: 'path', name: 'Main Trail' },
+      { from: 'n2', to: 'spur1', highway: 'path', name: 'Tiny Side Spur' },
+      { from: 'n3', to: 'peakMid', highway: 'path', name: 'Summit Trail' },
+      { from: 'peakMid', to: 'peakTop', highway: 'path', name: 'Summit Trail' },
+    ];
+    const graph = { source: 'osm' as const, nodes, edges, polylines: [] };
+
+    const makeStop = (id: string, lat: number, lon: number, minute: number): Viewpoint => ({
+      ...base,
+      id,
+      name: id,
+      location: { lat, lon, alt: 1800 },
+      recordedAt: `2026-12-27T11:${String(minute).padStart(2, '0')}:00Z`,
+    });
+
+    // Scenario 1: Clustered off-trail photos (45m off n1, all snapping to n1) + one photo drifted onto the 40m side twig
+    const stopsWithOffTrailCluster = [
+      makeStop('s0', 27.9696, -15.61, 0), // 44m south of n0 -> must not emit start stub
+      makeStop('s1', 27.9704, -15.60885, 5), // ~45m north of n1 (same-node cluster photo 1)
+      makeStop('s2', 27.97045, -15.60878, 6), // ~50m north of n1 (same-node cluster photo 2)
+      makeStop('s3', 27.97038, -15.60872, 7), // ~43m north of n1 (same-node cluster photo 3)
+      makeStop('s4', 27.9704, -15.6076, 12), // snaps onto 40m dead-end side twig spur1 -> pruned!
+      makeStop('s5', 27.97, -15.6052, 20), // n4
+    ];
+
+    const route = reconstructHikeRoute(stopsWithOffTrailCluster, graph, dem, { snapToTrails: true });
+
+    // Every single vertex in fullPath must lie strictly on the main trail (lat === 27.97), with ZERO off-trail or spur1 vertices!
+    expect(route.fullPath.length).toBeGreaterThanOrEqual(4);
+    for (const pt of route.fullPath) {
+      expect(pt.lat).toBeCloseTo(27.97, 5);
+    }
+    // Every consecutive leg must be strictly continuous (end of leg i === start of leg i+1, zero detached stumps!)
+    for (let i = 0; i < route.legs.length - 1; i++) {
+      const endA = route.legs[i].coords[route.legs[i].coords.length - 1];
+      const startB = route.legs[i + 1].coords[0];
+      expect(endA.lat).toBeCloseTo(startB.lat, 6);
+      expect(endA.lon).toBeCloseTo(startB.lon, 6);
+    }
+    // Same-node cluster legs (s1->s2, s2->s3) must stay 0m on the snapped trail node instead of direct off-trail stumps
+    expect(route.legs[1].distanceM).toBe(0);
+    expect(route.legs[2].distanceM).toBe(0);
+
+    // Scenario 2: Genuine 244m out-and-back summit excursion (n0 -> peakTop -> n4) must be 100% preserved!
+    const stopsOutAndBack = [
+      makeStop('o0', 27.97, -15.61, 0),
+      makeStop('o1', 27.9722, -15.6064, 15), // peakTop (~244m one-way -> 488m round-trip > 160m)
+      makeStop('o2', 27.97, -15.6052, 30),
+    ];
+    const outAndBackRoute = reconstructHikeRoute(stopsOutAndBack, graph, dem, { snapToTrails: true });
+    const reachedPeakTop = outAndBackRoute.fullPath.some(
+      (pt) => Math.abs(pt.lat - 27.9722) < 1e-5 && Math.abs(pt.lon - -15.6064) < 1e-5
+    );
+    expect(reachedPeakTop).toBe(true);
+  });
 });
 
 
