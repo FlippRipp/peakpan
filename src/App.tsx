@@ -1734,8 +1734,8 @@ export default function App() {
     );
   }
 
-  const showRoutePane = workspaceView === 'route' || workspaceView === 'split';
-  const showViewerPane = workspaceView === 'viewer' || workspaceView === 'split';
+  const showRoutePane = !replayOpen && (workspaceView === 'route' || workspaceView === 'split');
+  const showViewerPane = !replayOpen && (workspaceView === 'viewer' || workspaceView === 'split');
   const activeStopNum = stopNumberById.get(activeViewpoint.id);
   const terrainExaggeration = RELIEF_LEVELS[reliefIdx];
 

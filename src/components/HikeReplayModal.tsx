@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import * as maplibregl from 'maplibre-gl';
 import maplibreWorkerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url';
 import 'maplibre-gl/dist/maplibre-gl.css';
@@ -476,9 +476,34 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
   const dampedCamRef = useRef<ReplayCameraState | null>(null);
   const lastVfovRef = useRef<number>(42);
   const lastAppliedBgKeyRef = useRef<string>('');
-  const lastTraveledKeyRef = useRef<string>('');
-  const lastConeKeyRef = useRef<string>('');
+  const lastTrailSyncMsRef = useRef<number>(0);
+  const lastTrailSyncDistRef = useRef<number>(-999);
+  const lastBeaconSyncMsRef = useRef<number>(0);
+  const lastBeaconVisibleRef = useRef<boolean | null>(null);
+  const lastConeGeoKeyRef = useRef<string>('');
+  const lastConeOpacityRef = useRef<number>(-1);
   const lastIconScaleRef = useRef<number>(-1);
+  const lastGroundQueryRef = useRef<{ ms: number; lat: number; lon: number; alt: number | null }>({
+    ms: 0,
+    lat: 0,
+    lon: 0,
+    alt: null,
+  });
+  const lastStructKeyRef = useRef<string>('');
+  const lastHudSyncMsRef = useRef<number>(0);
+  const lastScrubSyncMsRef = useRef<number>(0);
+
+  // Direct DOM refs for 60fps opacity, Ken Burns scale, HUD text, and scrubber without 60Hz React re-renders
+  const mediaLayerRef = useRef<HTMLDivElement | null>(null);
+  const primaryMediaSlotRef = useRef<HTMLDivElement | null>(null);
+  const hudPillRef = useRef<HTMLDivElement | null>(null);
+  const hudDistRef = useRef<HTMLElement | null>(null);
+  const hudTimeRef = useRef<HTMLElement | null>(null);
+  const hudClockRef = useRef<HTMLSpanElement | null>(null);
+  const hudAltRef = useRef<HTMLElement | null>(null);
+  const finaleWrapRef = useRef<HTMLDivElement | null>(null);
+  const scrubberInputRef = useRef<HTMLInputElement | null>(null);
+
   const decodedPhotoRef = useRef<Record<string, string>>({});
   const decodedAssetsRef = useRef<
     Map<string, { url: string; objectUrl: boolean; warmImg: HTMLImageElement | null }>
@@ -509,9 +534,10 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
   const pumpPhotoDecodeQueue = useCallback(() => {
     const MAX_CONCURRENT = 2;
     const MAX_CACHED_PHOTOS = 6;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const isMobileViewport = Math.min(window.innerWidth, window.innerHeight) <= 700;
+    const dpr = Math.min(window.devicePixelRatio || 1, isMobileViewport ? 1.5 : 2);
     const maxLongEdge = Math.min(
-      1920,
+      isMobileViewport ? 1440 : 1920,
       Math.max(1080, Math.round(Math.max(window.innerWidth, window.innerHeight) * dpr))
     );
 
@@ -707,6 +733,7 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
       bearing: initialCam.bearing,
       maxPitch: 115,
       centerClampedToGround: false, // Allows true first-person horizon & upward peak tilts (>90°)
+      pixelRatio: Math.min(window.devicePixelRatio || 1, 1.5),
       interactive: false,
       attributionControl: false,
     });
@@ -921,13 +948,92 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
     map.triggerRepaint();
   }, [basemap, mapReady]);
 
-  // Apply physical 3D virtual eye camera pose & dynamic trail/FOV layers to MapLibre v6
+  // Compute a compact structural key so React only re-renders on phase/stop/media changes (~0.5Hz),
+  // while smooth 60fps opacity, Ken Burns scale, HUD text, and scrubber run via direct DOM refs!
+  const getStructuralFrameKey = useCallback((f: ReplayFrameState): string => {
+    const activeId = f.media.activeStop?.viewpoint.id ?? '';
+    const prevId = f.media.prevStop?.viewpoint.id ?? '';
+    const demoTick =
+      f.media.activeStop?.viewpoint.source === 'demo'
+        ? Math.round(f.media.stopElapsedSec * 24)
+        : 0;
+    return `${f.phase}|${f.activeClusterIndex}|${activeId}|${prevId}|${f.finaleOpacity > 0.02 ? 1 : 0}|${f.finaleOpacity > 0.4 ? 1 : 0}|${demoTick}`;
+  }, []);
+
+  const latestFrameRef = useRef<ReplayFrameState>(frame);
+
+  // Direct 60fps DOM animation (opacity, Ken Burns scale3d, HUD telemetry, scrubber) — zero React renders!
+  const syncDomToFrame = useCallback((f: ReplayFrameState, nowMs: number, force = false) => {
+    latestFrameRef.current = f;
+    if (mediaLayerRef.current) {
+      const layerOpacity = f.media.activeStop ? f.media.opacity : 0;
+      mediaLayerRef.current.style.opacity = layerOpacity <= 0.001 ? '0' : layerOpacity >= 0.999 ? '1' : layerOpacity.toFixed(3);
+    }
+
+    if (primaryMediaSlotRef.current) {
+      const slotOpacity = f.media.prevStop ? f.media.crossfadeAlpha : 1;
+      const scale = f.media.activeStop ? f.media.kenBurnsScale : 1;
+      primaryMediaSlotRef.current.style.opacity =
+        slotOpacity <= 0.001 ? '0' : slotOpacity >= 0.999 ? '1' : slotOpacity.toFixed(3);
+      primaryMediaSlotRef.current.style.transform =
+        Math.abs(scale - 1) > 0.0002 ? `scale3d(${scale.toFixed(4)}, ${scale.toFixed(4)}, 1)` : 'none';
+    }
+
+    if (hudPillRef.current) {
+      const hOp = f.hud.opacity;
+      hudPillRef.current.style.opacity = hOp <= 0.01 ? '0' : hOp >= 0.995 ? '1' : hOp.toFixed(3);
+      hudPillRef.current.style.visibility = hOp > 0.01 ? 'visible' : 'hidden';
+    }
+
+    if (finaleWrapRef.current) {
+      const fOp = f.finaleOpacity;
+      finaleWrapRef.current.style.opacity = fOp <= 0.01 ? '0' : fOp >= 0.995 ? '1' : fOp.toFixed(3);
+    }
+
+    if (force || nowMs - lastHudSyncMsRef.current >= 100) {
+      lastHudSyncMsRef.current = nowMs;
+      if (hudDistRef.current) {
+        const distTxt = formatHudDistance(f.hud.distM);
+        if (hudDistRef.current.textContent !== distTxt) hudDistRef.current.textContent = distTxt;
+      }
+      if (hudTimeRef.current) {
+        const durTxt = formatHudDuration(f.hud.elapsedSec);
+        if (hudTimeRef.current.textContent !== durTxt) hudTimeRef.current.textContent = durTxt;
+      }
+      if (hudClockRef.current) {
+        const clk = formatClockTime(f.hud.clockTimeMs);
+        const clkTxt = clk ? ` (${clk})` : '';
+        if (hudClockRef.current.textContent !== clkTxt) hudClockRef.current.textContent = clkTxt;
+      }
+      if (hudAltRef.current) {
+        const altTxt = `${Math.round(f.hud.altM).toLocaleString()} m`;
+        if (hudAltRef.current.textContent !== altTxt) hudAltRef.current.textContent = altTxt;
+      }
+    }
+
+    if (scrubberInputRef.current && (force || nowMs - lastScrubSyncMsRef.current >= 60)) {
+      lastScrubSyncMsRef.current = nowMs;
+      scrubberInputRef.current.value = f.timeSec.toFixed(2);
+    }
+  }, []);
+
+  // Re-apply latest 60fps DOM styles before paint after any discrete React render (prevents 1-frame flickers!)
+  useLayoutEffect(() => {
+    syncDomToFrame(latestFrameRef.current, performance.now(), true);
+  });
+
+  // Apply physical 3D virtual eye camera pose & throttled dynamic trail/FOV layers to MapLibre v6
   const syncMapToFrame = useCallback(
-    (f: ReplayFrameState, dt = 0.016, snapCamera = false) => {
+    (f: ReplayFrameState, dt = 0.016, snapCamera = false, nowMs = performance.now()) => {
       const map = mapRef.current;
       if (!map) return;
 
       const mediaFullyOpaque = f.phase === 'media' && f.media.opacity >= 0.995;
+      // While a photo/video is fading in over the stationary aligned 3D viewpoint, pause MapLibre
+      // camera & worker churn so 100% of the mobile GPU renders the smooth dissolve!
+      const mediaFadingIn =
+        f.phase === 'media' && f.media.opacity > 0.015 && f.media.opacity < 0.995 && !snapCamera;
+      if (mediaFadingIn) return;
 
       // Real-time critically-damped gimbal smoothing during continuous playback; exact snap when scrubbing or opaque
       let cam: ReplayCameraState;
@@ -943,16 +1049,36 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
       if (!mediaFullyOpaque || snapCamera || lastAppliedBgKeyRef.current !== bgKey) {
         lastAppliedBgKeyRef.current = bgKey;
         try {
-          if (Math.abs(cam.vfovDeg - lastVfovRef.current) > 0.15) {
+          if (Math.abs(cam.vfovDeg - lastVfovRef.current) > 0.35 || snapCamera) {
             map.setVerticalFieldOfView(cam.vfovDeg);
             lastVfovRef.current = cam.vfovDeg;
           }
 
-          const queriedGround = mapReady ? map.queryTerrainElevation([cam.eyeLon, cam.eyeLat]) : null;
+          let queriedGround: number | null = null;
+          if (mapReady) {
+            const gCache = lastGroundQueryRef.current;
+            const reuseCache =
+              !snapCamera &&
+              cam.firstPersonWeight < 0.15 &&
+              nowMs - gCache.ms < 65 &&
+              Math.abs(cam.eyeLat - gCache.lat) < 0.0005 &&
+              Math.abs(cam.eyeLon - gCache.lon) < 0.0005;
+            if (reuseCache) {
+              queriedGround = gCache.alt;
+            } else {
+              const q = map.queryTerrainElevation([cam.eyeLon, cam.eyeLat]);
+              queriedGround = q !== null && Number.isFinite(q) ? q : null;
+              lastGroundQueryRef.current = {
+                ms: nowMs,
+                lat: cam.eyeLat,
+                lon: cam.eyeLon,
+                alt: queriedGround,
+              };
+            }
+          }
+
           const groundSurfaceM =
-            queriedGround !== null && Number.isFinite(queriedGround)
-              ? queriedGround
-              : cam.groundAltM * terrainExaggeration;
+            queriedGround !== null ? queriedGround : cam.groundAltM * terrainExaggeration;
 
           // First-person stop lock sits right at hiker eye height (~5m above rendered DEM surface)
           // while aerial chase/overview keeps >= 55m clearance above ridges under the camera.
@@ -984,11 +1110,10 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
 
       if (!mapReady) return;
 
-      // Scale down draped stop dots, hiker beacon, and trail lines smoothly as the virtual camera
-      // dives toward eye level so 2D terrain-draped circles never magnify into blurry screen blobs!
+      // Quantize icon scale & trail fade to 0.05 steps (~20 paint updates per dive instead of 180)
       const rawScale = Math.max(0, 1 - Math.min(1, cam.firstPersonWeight * 1.55));
-      const iconScale = Number((rawScale * rawScale).toFixed(2));
-      const trailFade = Number(Math.max(0, 1 - Math.min(1, cam.firstPersonWeight * 1.25)).toFixed(2));
+      const iconScale = Math.round(rawScale * rawScale * 20) / 20;
+      const trailFade = Math.round(Math.max(0, 1 - Math.min(1, cam.firstPersonWeight * 1.25)) * 20) / 20;
 
       if (snapCamera || lastIconScaleRef.current !== iconScale) {
         lastIconScaleRef.current = iconScale;
@@ -1022,10 +1147,11 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
         }
       }
 
-      // Progressive traveled trail GeoJSON (skip redundant worker serialization when stationary)
-      const traveledKey = `${Math.round(f.traveledDistM)}:${f.beacon.visible ? 1 : 0}:${f.beacon.lat.toFixed(5)},${f.beacon.lon.toFixed(5)}`;
-      if (snapCamera || lastTraveledKeyRef.current !== traveledKey) {
-        lastTraveledKeyRef.current = traveledKey;
+      // Throttle full polyline GeoJSON worker serialization (~11Hz / >=14m) to eliminate mobile stutters!
+      const distDelta = Math.abs(f.traveledDistM - lastTrailSyncDistRef.current);
+      if (snapCamera || (distDelta >= 14 && nowMs - lastTrailSyncMsRef.current >= 90)) {
+        lastTrailSyncMsRef.current = nowMs;
+        lastTrailSyncDistRef.current = f.traveledDistM;
         const traveledSrc = map.getSource('replay-traveled') as maplibregl.GeoJSONSource | undefined;
         if (traveledSrc) {
           const coords: Array<[number, number]> = [];
@@ -1053,7 +1179,13 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
                 : [],
           });
         }
+      }
 
+      // Update tiny 1-point moving beacon smoothly at ~30Hz (or immediately on visibility change)
+      const beaconVisChanged = lastBeaconVisibleRef.current !== f.beacon.visible;
+      if (snapCamera || beaconVisChanged || (f.beacon.visible && nowMs - lastBeaconSyncMsRef.current >= 33)) {
+        lastBeaconSyncMsRef.current = nowMs;
+        lastBeaconVisibleRef.current = f.beacon.visible;
         const beaconSrc = map.getSource('replay-beacon') as maplibregl.GeoJSONSource | undefined;
         if (beaconSrc) {
           beaconSrc.setData({
@@ -1071,36 +1203,43 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
         }
       }
 
-      // Directional FOV orientation cone
-      const coneKey =
-        f.fovCone.visible && f.fovCone.opacity > 0.01
-          ? `1:${f.fovCone.lat.toFixed(5)},${f.fovCone.lon.toFixed(5)},${f.fovCone.yawDeg.toFixed(1)},${f.fovCone.opacity.toFixed(2)},${f.fovCone.pulse.toFixed(2)}`
-          : '0';
-      if (snapCamera || lastConeKeyRef.current !== coneKey) {
-        lastConeKeyRef.current = coneKey;
+      // Directional FOV orientation cone: quantize geometry pulse to 0.10 steps (~10 GeoJSON builds/stop)
+      // and separate cheap paint-opacity updates (0.04 steps) from GeoJSON geometry rebuilds!
+      const coneActive = f.fovCone.visible && f.fovCone.opacity > 0.01;
+      const quantizedPulse = Math.round(f.fovCone.pulse * 10) / 10;
+      const coneGeoKey = coneActive
+        ? `1:${f.fovCone.lat.toFixed(5)},${f.fovCone.lon.toFixed(5)},${f.fovCone.yawDeg.toFixed(1)},${quantizedPulse.toFixed(1)}`
+        : '0';
+
+      if (snapCamera || lastConeGeoKeyRef.current !== coneGeoKey) {
+        lastConeGeoKeyRef.current = coneGeoKey;
         const coneSrc = map.getSource('replay-fov-cone') as maplibregl.GeoJSONSource | undefined;
         const raySrc = map.getSource('replay-fov-ray') as maplibregl.GeoJSONSource | undefined;
         if (coneSrc && raySrc) {
-          if (f.fovCone.visible && f.fovCone.opacity > 0.01) {
+          if (coneActive) {
             const built = buildConeGeoJson(
               f.fovCone.lat,
               f.fovCone.lon,
               f.fovCone.yawDeg,
               f.fovCone.hfovDeg,
-              f.fovCone.pulse
+              quantizedPulse
             );
             coneSrc.setData(built.cone);
             raySrc.setData(built.ray);
-            map.setPaintProperty('replay-fov-fill', 'fill-opacity', 0.34 * f.fovCone.opacity);
-            map.setPaintProperty('replay-fov-outline', 'line-opacity', 0.92 * f.fovCone.opacity);
-            map.setPaintProperty('replay-fov-ray-line', 'line-opacity', 0.85 * f.fovCone.opacity);
           } else {
             coneSrc.setData({ type: 'FeatureCollection', features: [] });
             raySrc.setData({ type: 'FeatureCollection', features: [] });
-            map.setPaintProperty('replay-fov-fill', 'fill-opacity', 0);
-            map.setPaintProperty('replay-fov-outline', 'line-opacity', 0);
-            map.setPaintProperty('replay-fov-ray-line', 'line-opacity', 0);
           }
+        }
+      }
+
+      const coneOp = coneActive ? Math.round(f.fovCone.opacity * 25) / 25 : 0;
+      if (snapCamera || lastConeOpacityRef.current !== coneOp) {
+        lastConeOpacityRef.current = coneOp;
+        if (map.getLayer('replay-fov-fill')) {
+          map.setPaintProperty('replay-fov-fill', 'fill-opacity', 0.34 * coneOp);
+          map.setPaintProperty('replay-fov-outline', 'line-opacity', 0.92 * coneOp);
+          map.setPaintProperty('replay-fov-ray-line', 'line-opacity', 0.85 * coneOp);
         }
       }
     },
@@ -1110,8 +1249,11 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
   // Sync static frame whenever mapReady flips true so paused/scrubbed views paint immediately
   useEffect(() => {
     if (!mapReady) return;
-    syncMapToFrame(evaluateReplayFrame(plan, replayTimeRef.current), 0.016, true);
-  }, [mapReady, plan, syncMapToFrame]);
+    const f0 = evaluateReplayFrame(plan, replayTimeRef.current);
+    const now = performance.now();
+    syncMapToFrame(f0, 0.016, true, now);
+    syncDomToFrame(f0, now, true);
+  }, [mapReady, plan, syncMapToFrame, syncDomToFrame]);
 
   // Manage real <video> element playback synchronization (mount, onCanPlay, and rAF self-healing)
   const activeVideoStop =
@@ -1170,13 +1312,19 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeVideoId, frame.phase, isPlaying, isMuted, tryPlayVideo]);
 
-  // Pre-mount upcoming video at opacity 0 during zoom-in so frame 0 buffers before fade-in begins
-  const prewarmVideoStop =
-    frame.phase === 'zoom-in' &&
-    plan.clusters[frame.activeClusterIndex]?.entryStop.viewpoint.source === 'video'
-      ? plan.clusters[frame.activeClusterIndex].entryStop
+  // Pre-mount upcoming video OR already-decoded photo at opacity 0 during zoom-in so its
+  // GPU texture / video frame 0 is uploaded & composited BEFORE the fade-in even begins!
+  const prewarmEntryStop =
+    frame.phase === 'zoom-in'
+      ? (() => {
+          const entry = plan.clusters[frame.activeClusterIndex]?.entryStop;
+          if (!entry) return null;
+          if (entry.viewpoint.source === 'video') return entry;
+          if (entry.viewpoint.source === 'photo' && decodedPhotoMap[entry.viewpoint.id]) return entry;
+          return null;
+        })()
       : null;
-  const displayedPrimaryStop = frame.media.activeStop ?? prewarmVideoStop;
+  const displayedPrimaryStop = frame.media.activeStop ?? prewarmEntryStop;
   const displayedPrimaryVideoId =
     displayedPrimaryStop?.viewpoint.source === 'video' ? displayedPrimaryStop.viewpoint.id : null;
 
@@ -1201,8 +1349,8 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
     stalledSec: 0,
   });
 
-  // Main 60fps deterministic choreography loop — stops cleanly when paused or at finale,
-  // and never dies on transient MapLibre/media errors or stalled video decoders.
+  // Main 60fps deterministic choreography loop — drives WebGL & DOM directly at 60fps
+  // while triggering React renders ONLY on discrete phase/stop structural changes (~0.5Hz)!
   useEffect(() => {
     if (!isPlaying) return;
 
@@ -1248,7 +1396,8 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
           photoGateWaitRef.current.sec += dt;
           if (photoGateWaitRef.current.sec < 1.8) {
             const holdFrame = evaluateReplayFrame(plan, replayTimeRef.current);
-            syncMapToFrame(holdFrame, dt, false);
+            syncMapToFrame(holdFrame, dt, false, now);
+            syncDomToFrame(holdFrame, now, false);
             return;
           }
           // Timed out waiting for predecode -> fall back to direct src immediately and continue!
@@ -1331,15 +1480,23 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
           isPlayingRef.current = false;
           finished = true;
           const endFrame = evaluateReplayFrame(plan, replayTimeRef.current);
-          syncMapToFrame(endFrame, dt, true);
+          lastStructKeyRef.current = getStructuralFrameKey(endFrame);
+          syncMapToFrame(endFrame, dt, true, now);
+          syncDomToFrame(endFrame, now, true);
           setFrame(endFrame);
           setIsPlaying(false);
           return;
         }
 
         const nextFrame = evaluateReplayFrame(plan, replayTimeRef.current);
-        syncMapToFrame(nextFrame, dt, false);
-        setFrame(nextFrame);
+        syncMapToFrame(nextFrame, dt, false, now);
+        syncDomToFrame(nextFrame, now, false);
+
+        const nextStructKey = getStructuralFrameKey(nextFrame);
+        if (nextStructKey !== lastStructKeyRef.current) {
+          lastStructKeyRef.current = nextStructKey;
+          setFrame(nextFrame);
+        }
       } catch {
         // Never allow a transient MapLibre or media error to permanently kill the rAF playback loop
         replayTimeRef.current = Math.min(
@@ -1355,19 +1512,30 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
 
     rafId = window.requestAnimationFrame(tick);
     return () => window.cancelAnimationFrame(rafId);
-  }, [isPlaying, plan, syncMapToFrame, tryPlayVideo, enqueuePhotoDecode]);
+  }, [
+    isPlaying,
+    plan,
+    syncMapToFrame,
+    syncDomToFrame,
+    getStructuralFrameKey,
+    tryPlayVideo,
+    enqueuePhotoDecode,
+  ]);
 
   const seekTo = useCallback(
     (targetTimeSec: number, autoPlay?: boolean) => {
       const clamped = Math.max(0, Math.min(plan.totalDurationSec, targetTimeSec));
+      const now = performance.now();
       replayTimeRef.current = clamped;
       photoGateWaitRef.current = { id: null, sec: 0 };
       videoGateWaitRef.current = { id: null, sec: 0 };
       videoProgressRef.current = { id: null, lastTime: -1, stalledSec: 0 };
       playPendingRef.current = false;
       const next = evaluateReplayFrame(plan, clamped);
+      lastStructKeyRef.current = getStructuralFrameKey(next);
       prewarmAroundCluster(next.activeClusterIndex);
-      syncMapToFrame(next, 0.016, true);
+      syncMapToFrame(next, 0.016, true, now);
+      syncDomToFrame(next, now, true);
       setFrame(next);
 
       if (videoRef.current && next.media.activeStop?.viewpoint.source === 'video') {
@@ -1386,7 +1554,7 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
       }
       bumpControls();
     },
-    [plan, syncMapToFrame, bumpControls, prewarmAroundCluster]
+    [plan, syncMapToFrame, syncDomToFrame, getStructuralFrameKey, bumpControls, prewarmAroundCluster]
   );
 
   const handleTogglePlay = useCallback(() => {
@@ -1444,54 +1612,69 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
     opacity: number
   ) => {
     const vp = stop.viewpoint;
+    const slotStyle: React.CSSProperties = {
+      opacity,
+      transform: Math.abs(scale - 1) > 0.0002 ? `scale3d(${scale.toFixed(4)}, ${scale.toFixed(4)}, 1)` : 'none',
+    };
+
     if (vp.source === 'photo' && vp.imageUrl) {
       const hasPredecoded = Boolean(decodedPhotoMap[vp.id]);
       const predecodedSrc = decodedPhotoMap[vp.id] ?? vp.imageUrl;
       return (
-        <img
+        <div
           key={vp.id}
-          src={predecodedSrc}
-          alt={vp.name}
-          decoding={hasPredecoded ? 'sync' : 'async'}
-          className="replay-media-el"
-          style={{
-            opacity,
-            transform: `scale(${scale.toFixed(4)})`,
-          }}
-        />
+          ref={isPrimary ? primaryMediaSlotRef : undefined}
+          className="replay-media-slot"
+          style={slotStyle}
+        >
+          <img
+            src={predecodedSrc}
+            alt={vp.name}
+            decoding={hasPredecoded ? 'sync' : 'async'}
+            className="replay-media-el"
+          />
+        </div>
       );
     }
     if (vp.source === 'video' && vp.videoUrl) {
       return (
-        <video
+        <div
           key={vp.id}
-          ref={isPrimary ? videoRef : undefined}
-          src={vp.videoUrl}
-          className="replay-media-el"
+          ref={isPrimary ? primaryMediaSlotRef : undefined}
+          className="replay-media-slot"
           style={{ opacity }}
-          playsInline
-          preload="auto"
-          muted={!isPrimary || isMuted}
-          onCanPlay={(e) => {
-            if (isPrimary && frame.phase === 'media' && isPlayingRef.current) {
-              tryPlayVideo(e.currentTarget);
-            }
-          }}
-        />
+        >
+          <video
+            ref={isPrimary ? videoRef : undefined}
+            src={vp.videoUrl}
+            className="replay-media-el"
+            playsInline
+            preload="auto"
+            muted={!isPrimary || isMuted}
+            onCanPlay={(e) => {
+              if (isPrimary && frame.phase === 'media' && isPlayingRef.current) {
+                tryPlayVideo(e.currentTarget);
+              }
+            }}
+          />
+        </div>
       );
     }
     return (
       <div
         key={vp.id}
-        className="replay-media-demo-wrap"
+        ref={isPrimary ? primaryMediaSlotRef : undefined}
+        className="replay-media-slot"
         style={{ opacity }}
       >
-        <DemoReplayFrame
-          stop={stop}
-          demField={demField}
-          elapsedSec={isPrimary ? frame.media.stopElapsedSec : stop.mediaDurationSec}
-          durationSec={stop.mediaDurationSec}
-        />
+        <div className="replay-media-demo-wrap">
+          <DemoReplayFrame
+            stop={stop}
+            demField={demField}
+            elapsedSec={isPrimary ? frame.media.stopElapsedSec : stop.mediaDurationSec}
+            durationSec={stop.mediaDurationSec}
+          />
+        </div>
       </div>
     );
   };
@@ -1513,9 +1696,10 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
       {/* Fullscreen locked 3D Satellite MapLibre canvas */}
       <div ref={mapHostRef} className="replay-map-canvas" />
 
-      {/* Pure full-bleed photo/video layer (mounts immediately without opacity gate & pre-buffers zoom-in videos) */}
+      {/* Pure full-bleed photo/video layer (pre-mounted at opacity 0 during zoom-in; 60fps direct DOM opacity/scale) */}
       {displayedPrimaryStop && (
         <div
+          ref={mediaLayerRef}
           className="replay-media-layer"
           style={{ opacity: displayedLayerOpacity }}
         >
@@ -1530,32 +1714,36 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
         </div>
       )}
 
-      {/* Floating Distance / Time / Altitude Meter (fades completely to 0 during photos/videos) */}
-      {frame.hud.opacity > 0.01 && (
-        <div
-          className="replay-hud-pill"
-          style={{ opacity: frame.hud.opacity }}
-          aria-live="off"
-        >
-          <span className="replay-hud-metric">
-            <Route size={13} />
-            <strong>{formatHudDistance(frame.hud.distM)}</strong>
-          </span>
-          <span className="replay-hud-sep">·</span>
-          <span className="replay-hud-metric">
-            <Clock size={13} />
-            <strong>
-              {formatHudDuration(frame.hud.elapsedSec)}
-              {clockLabel ? <span className="replay-hud-clock"> ({clockLabel})</span> : null}
-            </strong>
-          </span>
-          <span className="replay-hud-sep">·</span>
-          <span className="replay-hud-metric">
-            <Mountain size={13} />
-            <strong>{Math.round(frame.hud.altM).toLocaleString()} m</strong>
-          </span>
-        </div>
-      )}
+      {/* Floating Distance / Time / Altitude Meter (kept mounted; opacity/text animated directly at 0 React renders) */}
+      <div
+        ref={hudPillRef}
+        className="replay-hud-pill"
+        style={{
+          opacity: frame.hud.opacity,
+          visibility: frame.hud.opacity > 0.01 ? 'visible' : 'hidden',
+        }}
+        aria-live="off"
+      >
+        <span className="replay-hud-metric">
+          <Route size={13} />
+          <strong ref={hudDistRef}>{formatHudDistance(frame.hud.distM)}</strong>
+        </span>
+        <span className="replay-hud-sep">·</span>
+        <span className="replay-hud-metric">
+          <Clock size={13} />
+          <strong>
+            <span ref={hudTimeRef}>{formatHudDuration(frame.hud.elapsedSec)}</span>
+            <span ref={hudClockRef} className="replay-hud-clock">
+              {clockLabel ? ` (${clockLabel})` : ''}
+            </span>
+          </strong>
+        </span>
+        <span className="replay-hud-sep">·</span>
+        <span className="replay-hud-metric">
+          <Mountain size={13} />
+          <strong ref={hudAltRef}>{Math.round(frame.hud.altM).toLocaleString()} m</strong>
+        </span>
+      </div>
 
       {/* Top-right Exit button (auto-hides with controls) */}
       <button
@@ -1575,6 +1763,7 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
       {/* Hike Summary Finale Card over full-trail 3D overview */}
       {frame.finaleOpacity > 0.02 && (
         <div
+          ref={finaleWrapRef}
           className="replay-finale-wrap"
           style={{ opacity: frame.finaleOpacity }}
           onClick={(e) => e.stopPropagation()}
@@ -1646,12 +1835,13 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
       >
         <div className="replay-scrub-wrap">
           <input
+            ref={scrubberInputRef}
             type="range"
             className="replay-scrubber"
             min={0}
             max={plan.totalDurationSec}
             step={0.05}
-            value={frame.timeSec}
+            defaultValue={0}
             aria-label="Replay timeline"
             onChange={(e) => seekTo(Number.parseFloat(e.target.value))}
           />

@@ -200,6 +200,7 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
         pitch: is3D ? 68 : 0,
         bearing: -22,
         maxPitch: 85,
+        pixelRatio: Math.min(window.devicePixelRatio || 1, 1.75),
         attributionControl: { compact: true },
       });
     } catch (err) {
