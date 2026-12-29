@@ -727,4 +727,57 @@ describe('DEM horizon synthesis, line-of-sight, skyline matcher & trail router',
     expect(record.viewpoints[0].imageUrl).toBe('/api/local-media/file?name=PXL_20261227_120008372.jpg');
     expect(record.viewpoints[1].videoUrl).toBeUndefined();
   });
+
+  it('maintains continuous flowing camera pose and trail distance across all zoom/travel phase seams', () => {
+    const dem = createGranCanariaSyntheticDem();
+    const graph = createGranCanariaDemoTrailGraph();
+    const stops = GRAN_CANARIA_DEMO_VIEWPOINTS;
+    const route = reconstructHikeRoute(stops, graph, dem, { snapToTrails: true });
+    const plan = buildReplayTimeline(stops, route);
+
+    const wrapAngleDiff = (a: number, b: number) => {
+      let d = (b - a) % 360;
+      if (d > 180) d -= 360;
+      if (d < -180) d += 360;
+      return Math.abs(d);
+    };
+
+    const seamIds = ['zoom-in-0', 'travel-1', 'zoom-in-1', 'travel-2', 'zoom-in-2', 'finale'];
+    for (const segId of seamIds) {
+      const seg = plan.segments.find((s) => s.id === segId);
+      expect(seg, `segment ${segId} exists`).toBeDefined();
+      const t = seg!.startSec;
+      const before = evaluateReplayFrame(plan, t - 0.016);
+      const after = evaluateReplayFrame(plan, t + 0.016);
+
+      // Trail progress never jumps backward or teleports across a seam
+      const dDist = after.traveledDistM - before.traveledDistM;
+      expect(dDist, `${segId} dDist non-negative`).toBeGreaterThanOrEqual(-0.01);
+      expect(dDist, `${segId} dDist continuous`).toBeLessThan(8);
+
+      // Camera 3D eye pose has zero sudden jump across ±16ms (32ms window)
+      expect(Math.abs(after.camera.eyeLat - before.camera.eyeLat), `${segId} lat`).toBeLessThan(0.0005);
+      expect(Math.abs(after.camera.eyeLon - before.camera.eyeLon), `${segId} lon`).toBeLessThan(0.0005);
+      expect(Math.abs(after.camera.eyeAltM - before.camera.eyeAltM), `${segId} alt`).toBeLessThan(12);
+      expect(wrapAngleDiff(before.camera.bearing, after.camera.bearing), `${segId} bearing`).toBeLessThan(5);
+      expect(Math.abs(after.camera.pitch - before.camera.pitch), `${segId} pitch`).toBeLessThan(3);
+      expect(
+        Math.abs(after.camera.firstPersonWeight - before.camera.firstPersonWeight),
+        `${segId} fpWeight`
+      ).toBeLessThan(0.05);
+    }
+
+    // Verify smooth forward glide already starts during the second half of zoom-out-0 before travel-1
+    const zoomOut0 = plan.segments.find((s) => s.id === 'zoom-out-0')!;
+    const fZoomOutEarly = evaluateReplayFrame(plan, zoomOut0.startSec + 0.2);
+    const fZoomOutLate = evaluateReplayFrame(plan, zoomOut0.endSec - 0.05);
+    expect(fZoomOutLate.traveledDistM).toBeGreaterThan(fZoomOutEarly.traveledDistM + 20);
+
+    // Verify approach roll-in continues gliding forward during the start of zoom-in-1
+    const zoomIn1 = plan.segments.find((s) => s.id === 'zoom-in-1')!;
+    const fZoomInStart = evaluateReplayFrame(plan, zoomIn1.startSec + 0.01);
+    const fZoomInEnd = evaluateReplayFrame(plan, zoomIn1.endSec - 0.01);
+    expect(fZoomInEnd.traveledDistM).toBeGreaterThan(fZoomInStart.traveledDistM + 20);
+  });
 });
+

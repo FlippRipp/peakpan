@@ -322,12 +322,14 @@ const DemoReplayFrame: React.FC<{
 function dampCameraPose(
   prev: ReplayCameraState,
   target: ReplayCameraState,
-  dt: number,
-  phase: ReplayFrameState['phase']
+  dt: number
 ): ReplayCameraState {
-  // Silky low-pass gimbal spring during aerial trail flight; tighter precision lock on first-person dive-in/out
-  const posRate = phase === 'travel' ? 3.4 : 11.0;
-  const angRate = phase === 'travel' ? 2.6 : 11.0;
+  // Continuously blend stiffness from silky aerial gimbal follow (firstPersonWeight = 0)
+  // into crisp eye-level precision lock (firstPersonWeight = 1) with zero step jump at phase seams
+  const fp = Math.max(0, Math.min(1, Math.max(prev.firstPersonWeight, target.firstPersonWeight)));
+  const s = fp * fp * (3 - 2 * fp);
+  const posRate = lerp(4.0, 12.0, s);
+  const angRate = lerp(3.0, 12.0, s);
   const aPos = 1 - Math.exp(-posRate * dt);
   const aAng = 1 - Math.exp(-angRate * dt);
 
@@ -733,7 +735,7 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
       if (snapCamera || mediaFullyOpaque || !dampedCamRef.current) {
         cam = f.camera;
       } else {
-        cam = dampCameraPose(dampedCamRef.current, f.camera, Math.max(0.001, dt), f.phase);
+        cam = dampCameraPose(dampedCamRef.current, f.camera, Math.max(0.001, dt));
       }
       dampedCamRef.current = cam;
 
