@@ -873,10 +873,40 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
     syncMapToFrame(evaluateReplayFrame(plan, replayTimeRef.current), 0.016, true);
   }, [mapReady, plan, syncMapToFrame]);
 
-  // Manage real <video> element playback synchronization
+  // Manage real <video> element playback synchronization (mount, onCanPlay, and rAF self-healing)
   const activeVideoStop =
     frame.media.activeStop?.viewpoint.source === 'video' ? frame.media.activeStop : null;
   const activeVideoId = activeVideoStop?.viewpoint.id ?? null;
+  const playPendingRef = useRef<boolean>(false);
+
+  const tryPlayVideo = useCallback((vid: HTMLVideoElement | null) => {
+    if (!vid || !isPlayingRef.current || !vid.paused || vid.ended || playPendingRef.current) {
+      return;
+    }
+    playPendingRef.current = true;
+    vid.muted = isMuted;
+    vid.playbackRate = speedRef.current;
+    const promise = vid.play();
+    if (promise && typeof promise.then === 'function') {
+      promise
+        .then(() => {
+          playPendingRef.current = false;
+        })
+        .catch(() => {
+          // Fallback to muted playback if mobile autoplay policy blocks unmuted play
+          vid.muted = true;
+          setIsMuted(true);
+          vid
+            .play()
+            .catch(() => {})
+            .finally(() => {
+              playPendingRef.current = false;
+            });
+        });
+    } else {
+      playPendingRef.current = false;
+    }
+  }, [isMuted]);
 
   useEffect(() => {
     const vid = videoRef.current;
@@ -893,18 +923,12 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
           // ignore if metadata still loading
         }
       }
-      if (vid.paused && !vid.ended) {
-        vid.play().catch(() => {
-          vid.muted = true;
-          setIsMuted(true);
-          vid.play().catch(() => {});
-        });
-      }
-    } else if (!isPlaying && !vid.paused) {
+      tryPlayVideo(vid);
+    } else if ((!isPlaying || frame.phase !== 'media') && !vid.paused) {
       vid.pause();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeVideoId, frame.phase, isPlaying, isMuted]);
+  }, [activeVideoId, frame.phase, isPlaying, isMuted, tryPlayVideo]);
 
   // Main 60fps deterministic choreography loop — stops completely when paused or at finale
   useEffect(() => {
@@ -943,7 +967,6 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
         upcomingPhoto !== null && !decodedPhotoRef.current[upcomingPhoto.viewpoint.id];
 
       if (photoStillDecoding) {
-        // Hold right at the aligned 3D viewpoint until the single-texture photo is 100% decoded
         const holdFrame = evaluateReplayFrame(plan, replayTimeRef.current);
         syncMapToFrame(holdFrame, dt, false);
         rafId = window.requestAnimationFrame(tick);
@@ -951,13 +974,25 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
       }
 
       if (isRealVideoMedia && vid && curSeg) {
-        if (vid.ended) {
+        if (vid.ended || vid.error) {
           replayTimeRef.current = curSeg.endSec + 0.001;
-        } else if (!vid.paused && vid.readyState >= 2) {
-          const targetT = curSeg.startSec + vid.currentTime;
-          replayTimeRef.current = Math.min(curSeg.endSec - 0.01, Math.max(replayTimeRef.current, targetT));
         } else {
-          replayTimeRef.current += dt * speedRef.current * 0.25;
+          // Self-healing play kick in case video mounted or finished buffering after segment start
+          if (vid.paused && !playPendingRef.current) {
+            tryPlayVideo(vid);
+          }
+          if (!vid.paused && vid.readyState >= 2) {
+            const targetT = curSeg.startSec + vid.currentTime;
+            replayTimeRef.current = Math.min(
+              curSeg.endSec - 0.01,
+              Math.max(replayTimeRef.current, targetT)
+            );
+          } else if (vid.readyState < 2) {
+            // Hold cleanly while initial video frame decodes so it fades in from frame 0
+            replayTimeRef.current = Math.max(replayTimeRef.current, curSeg.startSec + 0.001);
+          } else {
+            replayTimeRef.current += dt * speedRef.current * 0.25;
+          }
         }
       } else {
         replayTimeRef.current += dt * speedRef.current;
@@ -982,7 +1017,7 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
 
     rafId = window.requestAnimationFrame(tick);
     return () => window.cancelAnimationFrame(rafId);
-  }, [isPlaying, plan, syncMapToFrame]);
+  }, [isPlaying, plan, syncMapToFrame, tryPlayVideo]);
 
   const seekTo = useCallback(
     (targetTimeSec: number, autoPlay?: boolean) => {
@@ -1093,6 +1128,11 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
           playsInline
           preload="auto"
           muted={!isPrimary || isMuted}
+          onCanPlay={(e) => {
+            if (isPrimary && frame.phase === 'media' && isPlayingRef.current) {
+              tryPlayVideo(e.currentTarget);
+            }
+          }}
         />
       );
     }
@@ -1112,6 +1152,16 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
     );
   };
 
+  // Pre-mount upcoming video at opacity 0 during zoom-in so frame 0 buffers before fade-in begins
+  const prewarmVideoStop =
+    frame.phase === 'zoom-in' &&
+    plan.clusters[frame.activeClusterIndex]?.entryStop.viewpoint.source === 'video'
+      ? plan.clusters[frame.activeClusterIndex].entryStop
+      : null;
+
+  const displayedPrimaryStop = frame.media.activeStop ?? prewarmVideoStop;
+  const displayedLayerOpacity = frame.media.activeStop ? frame.media.opacity : 0;
+
   const clockLabel = formatClockTime(frame.hud.clockTimeMs);
   const showControls = controlsVisible || !isPlaying;
 
@@ -1127,18 +1177,18 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
       {/* Fullscreen locked 3D Satellite MapLibre canvas */}
       <div ref={mapHostRef} className="replay-map-canvas" />
 
-      {/* Pure full-bleed photo/video layer (zero HUD overlays while visible) */}
-      {frame.media.activeStop && frame.media.opacity > 0.005 && (
+      {/* Pure full-bleed photo/video layer (mounts immediately without opacity gate & pre-buffers zoom-in videos) */}
+      {displayedPrimaryStop && (
         <div
           className="replay-media-layer"
-          style={{ opacity: frame.media.opacity }}
+          style={{ opacity: displayedLayerOpacity }}
         >
           {frame.media.prevStop &&
             renderStopMediaNode(frame.media.prevStop, false, 1.032, 1)}
           {renderStopMediaNode(
-            frame.media.activeStop,
+            displayedPrimaryStop,
             true,
-            frame.media.kenBurnsScale,
+            frame.media.activeStop ? frame.media.kenBurnsScale : 1,
             frame.media.prevStop ? frame.media.crossfadeAlpha : 1
           )}
         </div>
