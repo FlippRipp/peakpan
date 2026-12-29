@@ -69,6 +69,7 @@ function buildFovConeFeature(lat: number, lon: number, yawDeg: number, hfovDeg: 
 function createHighFidelity3DStyle(exaggeration: number): maplibregl.StyleSpecification {
   return {
     version: 8,
+    transition: { duration: 0, delay: 0 },
     sources: {
       'esri-satellite': {
         type: 'raster',
@@ -159,6 +160,27 @@ function createHighFidelity3DStyle(exaggeration: number): maplibregl.StyleSpecif
   };
 }
 
+interface TrackedStopMarker {
+  marker: maplibregl.Marker;
+  btn: HTMLButtonElement;
+  lat: number;
+  lon: number;
+  altM: number;
+  isActive: boolean;
+}
+
+function computeExploreMarkerScale(dist3DM: number, isActive: boolean): { scale: number; opacity: number } {
+  const safeD = Math.max(25, dist3DM);
+  // Natural 3D perspective: shrinks smoothly with distance beyond 900m,
+  // and gently compacts when zoomed right onto the terrain (<260m) so pins never feel huge.
+  const farScale = Math.max(0.54, Math.min(1, Math.pow(900 / Math.max(900, safeD), 0.34)));
+  const nearFactor = safeD < 260 ? 0.68 + 0.32 * Math.max(0, (safeD - 45) / 215) : 1;
+  const base = farScale * nearFactor;
+  const scale = isActive ? Math.min(1.04, base + 0.08) : base;
+  const opacity = isActive ? 1 : Math.max(0.76, Math.min(1, 0.76 + 0.24 * farScale));
+  return { scale, opacity };
+}
+
 export const HikeMap3D: React.FC<HikeMap3DProps> = ({
   viewpoints,
   activeViewpoint,
@@ -175,9 +197,14 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
-  const markersRef = useRef<maplibregl.Marker[]>([]);
+  const markersRef = useRef<TrackedStopMarker[]>([]);
+  const exaggerationRef = useRef<number>(terrainExaggeration);
   const [mapReady, setMapReady] = useState(false);
   const [webglError, setWebglError] = useState<string | null>(null);
+
+  useEffect(() => {
+    exaggerationRef.current = terrainExaggeration;
+  }, [terrainExaggeration]);
 
   const stopNumberById = useMemo(() => {
     const m = new Map<string, number>();
@@ -253,9 +280,9 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
         source: 'hike-route',
         layout: { 'line-join': 'round', 'line-cap': 'round' },
         paint: {
-          'line-color': 'rgba(235, 118, 56, 0.48)',
-          'line-width': ['interpolate', ['linear'], ['zoom'], 11, 9, 14.5, 10, 17, 5, 19, 2.2],
-          'line-blur': ['interpolate', ['linear'], ['zoom'], 11, 4, 16, 3, 19, 1.2],
+          'line-color': 'rgba(235, 118, 56, 0.44)',
+          'line-width': ['interpolate', ['linear'], ['zoom'], 11, 7.5, 14.5, 6.8, 17, 3.6, 19, 1.8],
+          'line-blur': ['interpolate', ['linear'], ['zoom'], 11, 3.5, 16, 2.4, 19, 1.0],
         },
       });
       map.addLayer({
@@ -265,7 +292,7 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
         layout: { 'line-join': 'round', 'line-cap': 'round' },
         paint: {
           'line-color': '#1a120d',
-          'line-width': ['interpolate', ['linear'], ['zoom'], 11, 4.6, 14.5, 5.2, 17, 3.0, 19, 1.5],
+          'line-width': ['interpolate', ['linear'], ['zoom'], 11, 4.0, 14.5, 3.8, 17, 2.2, 19, 1.1],
         },
       });
       map.addLayer({
@@ -275,7 +302,7 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
         layout: { 'line-join': 'round', 'line-cap': 'round' },
         paint: {
           'line-color': '#ff8c4a',
-          'line-width': ['interpolate', ['linear'], ['zoom'], 11, 3.0, 14.5, 3.4, 17, 2.0, 19, 1.0],
+          'line-width': ['interpolate', ['linear'], ['zoom'], 11, 2.6, 14.5, 2.5, 17, 1.5, 19, 0.75],
         },
       });
 
@@ -290,7 +317,7 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
         source: 'camera-fov',
         paint: {
           'fill-color': '#4cb8a0',
-          'fill-opacity': 0.28,
+          'fill-opacity': 0.26,
         },
       });
       map.addLayer({
@@ -299,11 +326,11 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
         source: 'camera-fov',
         paint: {
           'line-color': '#6ef0d2',
-          'line-width': ['interpolate', ['linear'], ['zoom'], 11, 1.6, 15, 1.8, 18, 0.9],
+          'line-width': ['interpolate', ['linear'], ['zoom'], 11, 1.4, 15, 1.3, 18, 0.75],
         },
       });
 
-      // Elevation profile hover scrub dot
+      // Elevation profile hover scrub dot (viewport-scaled so 3D pitch never blows up foreground dots)
       map.addSource('hover-dot', {
         type: 'geojson',
         data: { type: 'FeatureCollection', features: [] },
@@ -313,14 +340,16 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
         type: 'circle',
         source: 'hover-dot',
         paint: {
-          'circle-radius': ['interpolate', ['linear'], ['zoom'], 11, 5.5, 15, 6.2, 17.5, 3.6, 19, 2.0],
+          'circle-pitch-scale': 'viewport',
+          'circle-pitch-alignment': 'viewport',
+          'circle-radius': ['interpolate', ['linear'], ['zoom'], 11, 4.6, 15, 5.2, 17.5, 3.8, 19, 2.6],
           'circle-color': '#5ce8c6',
-          'circle-stroke-width': ['interpolate', ['linear'], ['zoom'], 11, 1.8, 16, 2.0, 19, 0.9],
+          'circle-stroke-width': ['interpolate', ['linear'], ['zoom'], 11, 1.5, 16, 1.6, 19, 1.0],
           'circle-stroke-color': '#10151c',
         },
       });
 
-      // Named summit peak dots
+      // Named summit peak dots (viewport-scaled so close ridges never inflate huge)
       map.addSource('summit-peaks', {
         type: 'geojson',
         data: { type: 'FeatureCollection', features: [] },
@@ -330,9 +359,11 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
         type: 'circle',
         source: 'summit-peaks',
         paint: {
-          'circle-radius': ['interpolate', ['linear'], ['zoom'], 11, 3.2, 15, 3.5, 18, 1.8],
+          'circle-pitch-scale': 'viewport',
+          'circle-pitch-alignment': 'viewport',
+          'circle-radius': ['interpolate', ['linear'], ['zoom'], 11, 2.6, 15, 3.0, 18, 2.2],
           'circle-color': '#f5ebd8',
-          'circle-stroke-width': ['interpolate', ['linear'], ['zoom'], 11, 1.2, 16, 1.4, 18, 0.7],
+          'circle-stroke-width': ['interpolate', ['linear'], ['zoom'], 11, 1.0, 16, 1.2, 18, 0.8],
           'circle-stroke-color': '#121720',
         },
       });
@@ -356,7 +387,7 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
 
     return () => {
       resizeObserver.disconnect();
-      markersRef.current.forEach((m) => m.remove());
+      markersRef.current.forEach((m) => m.marker.remove());
       markersRef.current = [];
       map.remove();
       mapRef.current = null;
@@ -493,12 +524,13 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
   }, [hoveredSample, mapReady]);
 
   // Render compact numbered clickable HTML markers in chronological order.
-  // Co-located stops (< 35m apart) fan out slightly in screen pixels so no stop number is ever hidden.
+  // Each marker is wrapped in a bare `.map-stop-anchor` so GPU distance-scaling transforms
+  // on `.map-stop-marker` never conflict with MapLibre's `translate(...)` positioning.
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
 
-    markersRef.current.forEach((m) => m.remove());
+    markersRef.current.forEach((m) => m.marker.remove());
     markersRef.current = [];
 
     const hasPlaced = viewpoints.some((v) => v.gpsSource !== 'unplaced');
@@ -565,40 +597,107 @@ export const HikeMap3D: React.FC<HikeMap3DProps> = ({
         ? new Date(vp.recordedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
         : '';
 
-      const el = document.createElement('button');
-      el.type = 'button';
-      el.className = `map-stop-marker ${isActive ? 'active' : 'compact'}`;
-      el.style.zIndex = isActive ? '14' : String(2 + (stopNum % 8));
-      el.title = `#${stopNum} ${vp.name}${timeTitle ? ` · ${timeTitle}` : ''} (${Math.round(vp.location.alt)} m) — tap to open`;
-      el.setAttribute('aria-label', `Stop ${stopNum}: ${vp.name}`);
+      const anchor = document.createElement('div');
+      anchor.className = 'map-stop-anchor';
+      anchor.style.zIndex = isActive ? '14' : String(2 + (stopNum % 8));
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `map-stop-marker ${isActive ? 'active' : 'compact'}`;
+      btn.title = `#${stopNum} ${vp.name}${timeTitle ? ` · ${timeTitle}` : ''} (${Math.round(vp.location.alt)} m) — tap to open`;
+      btn.setAttribute('aria-label', `Stop ${stopNum}: ${vp.name}`);
 
       const badge = document.createElement('span');
       badge.className = 'map-stop-num';
       badge.textContent = String(stopNum);
-      el.appendChild(badge);
+      btn.appendChild(badge);
 
       if (isActive) {
         const label = document.createElement('span');
         label.className = 'map-stop-label';
         label.textContent = shortLabel;
-        el.appendChild(label);
+        btn.appendChild(label);
       }
 
-      el.addEventListener('click', (e) => {
+      btn.addEventListener('click', (e) => {
         e.stopPropagation();
         onSelectViewpoint(vp.id, true);
       });
 
+      anchor.appendChild(btn);
+
       const offset = clusterOffsets.get(vp.id) ?? [0, 0];
       const marker = new maplibregl.Marker({
-        element: el,
+        element: anchor,
         anchor: 'center',
         offset,
       })
         .setLngLat([vp.location.lon, vp.location.lat])
         .addTo(map);
-      markersRef.current.push(marker);
+      markersRef.current.push({
+        marker,
+        btn,
+        lat: vp.location.lat,
+        lon: vp.location.lon,
+        altM: vp.location.alt,
+        isActive,
+      });
     }
+
+    // Continuously distance-scale HTML stop markers by true 3D Euclidean distance from the camera
+    const syncMarkerDistanceScales = () => {
+      if (markersRef.current.length === 0) return;
+      const center = map.getCenter();
+      const centerElevM = map.getCenterElevation();
+      const zoom = map.getZoom();
+      const pitchRad = map.getPitch() * DEG2RAD;
+      const bearingRad = map.getBearing() * DEG2RAD;
+      const vfovDeg =
+        typeof map.getVerticalFieldOfView === 'function' ? map.getVerticalFieldOfView() : 36.87;
+      const viewH = Math.max(200, containerRef.current?.clientHeight || window.innerHeight || 720);
+      const centerCosLat = Math.max(0.2, Math.cos(center.lat * DEG2RAD));
+      const mpp = (78271.51696 * centerCosLat) / Math.pow(2, zoom);
+      const camToCenterM = (viewH / (2 * Math.tan((vfovDeg * DEG2RAD) * 0.5))) * mpp;
+
+      const horizBackM = camToCenterM * Math.sin(pitchRad);
+      const camAltM = centerElevM + camToCenterM * Math.cos(pitchRad);
+      const camLat = center.lat - ((horizBackM * Math.cos(bearingRad)) / EARTH_RADIUS_M) * RAD2DEG;
+      const camLon =
+        center.lng - ((horizBackM * Math.sin(bearingRad)) / (EARTH_RADIUS_M * centerCosLat)) * RAD2DEG;
+      const camCosLat = Math.max(0.2, Math.cos(camLat * DEG2RAD));
+      const exag = exaggerationRef.current;
+
+      for (const item of markersRef.current) {
+        const horizM = Math.hypot(
+          (item.lat - camLat) * 111320,
+          (item.lon - camLon) * 111320 * camCosLat
+        );
+        const dzM = camAltM - item.altM * exag;
+        const dist3DM = Math.hypot(horizM, dzM);
+        const { scale, opacity } = computeExploreMarkerScale(dist3DM, item.isActive);
+        item.btn.style.setProperty('--dist-scale', scale.toFixed(3));
+        item.btn.style.opacity = opacity.toFixed(2);
+      }
+    };
+
+    let rafId = 0;
+    const scheduleSync = () => {
+      if (rafId !== 0) return;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = 0;
+        syncMarkerDistanceScales();
+      });
+    };
+
+    syncMarkerDistanceScales();
+    map.on('move', scheduleSync);
+    map.on('resize', scheduleSync);
+
+    return () => {
+      map.off('move', scheduleSync);
+      map.off('resize', scheduleSync);
+      if (rafId !== 0) window.cancelAnimationFrame(rafId);
+    };
   }, [viewpoints, activeViewpoint.id, stopNumberById, mapReady, onSelectViewpoint]);
 
   const handleFitBounds = () => {

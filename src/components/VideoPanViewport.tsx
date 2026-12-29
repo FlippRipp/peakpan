@@ -569,15 +569,22 @@ export const VideoPanViewport = forwardRef<VideoPanViewportHandle, VideoPanViewp
             {visibleVpPins.map((pin) => {
               const isPhoto = pin.subtitle?.toLowerCase().includes('photo');
               const labelText = `${pin.stopNumber ? `#${pin.stopNumber} ` : ''}${pin.label} (${formatDistance(pin.distanceM)}, ${formatElevationDelta(pin.elevationDeltaM)}${pin.visible ? '' : ', behind ridge'})`;
+              const pinScale = Math.max(
+                0.7,
+                Math.min(1.02, Math.pow(350 / Math.max(350, pin.distanceM), 0.16))
+              );
               return (
                 <button
                   key={pin.id}
                   type="button"
                   className={`vp-dot-pin ${pin.visible ? '' : 'occluded'} ${isPhoto ? 'is-photo' : 'is-video'}`}
-                  style={{
-                    left: `${pin.screenX * 100}%`,
-                    top: `${pin.screenY * 100}%`,
-                  }}
+                  style={
+                    {
+                      left: `${pin.screenX * 100}%`,
+                      top: `${pin.screenY * 100}%`,
+                      '--pin-scale': pinScale.toFixed(3),
+                    } as React.CSSProperties
+                  }
                   onClick={() => pin.targetViewpointId && onJumpToViewpoint(pin.targetViewpointId)}
                   title={labelText}
                   aria-label={`Jump to ${labelText}`}

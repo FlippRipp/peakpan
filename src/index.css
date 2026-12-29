@@ -601,7 +601,15 @@ select {
 }
 
 /* Numbered Stop Markers on MapLibre 3D */
+.map-stop-anchor {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+
 .map-stop-marker {
+  pointer-events: auto;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -613,7 +621,9 @@ select {
   color: var(--ink-primary);
   cursor: pointer;
   box-shadow: 0 5px 14px rgba(0, 0, 0, 0.52);
-  transition: transform 140ms ease, border-color 140ms ease;
+  transform: scale(var(--dist-scale, 1));
+  will-change: transform;
+  transition: border-color 140ms ease;
 }
 
 .map-stop-marker.compact {
@@ -633,7 +643,10 @@ select {
 }
 
 .map-stop-marker:hover {
-  transform: scale(1.12);
+  transform: scale(calc(var(--dist-scale, 1) * 1.12));
+}
+
+.map-stop-anchor:hover {
   z-index: 16 !important;
 }
 
@@ -2040,7 +2053,7 @@ select {
 /* Compact icon-only viewpoint pin dots (no huge cards covering the mountains!) */
 .vp-dot-pin {
   position: absolute;
-  transform: translate(-50%, -50%);
+  transform: translate(-50%, -50%) scale(var(--pin-scale, 1));
   width: 24px;
   height: 24px;
   border-radius: 999px;
@@ -2063,7 +2076,7 @@ select {
 
 .vp-dot-pin:hover,
 .vp-dot-pin:focus-visible {
-  transform: translate(-50%, -50%) scale(1.22);
+  transform: translate(-50%, -50%) scale(calc(var(--pin-scale, 1) * 1.22));
   z-index: 12;
   outline: none;
 }
