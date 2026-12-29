@@ -76,6 +76,18 @@ export interface ReplayStopCluster {
   entryStop: ReplayStopItem;
   exitStop: ReplayStopItem;
   stops: ReplayStopItem[];
+  /** Absolute yaw difference (0..180°) between incoming trail heading and entryStop.startYawDeg */
+  entryTurnDeg: number;
+  /** Absolute yaw difference (0..180°) between exitStop.endYawDeg and outgoing trail heading */
+  exitTurnDeg: number;
+  /** Fraction of yaw already orbited around the trail path when zoom-in begins */
+  entryPreYaw: number;
+  /** Approach distance rolled smoothly into the first half of zoom-in */
+  entryLeadM: number;
+  /** Roll-out distance accelerated out of zoom-out AFTER camera sees the trail */
+  exitLeadM: number;
+  /** Normalized u in zoom-out when trail forward motion begins (delayed until camera faces trail) */
+  exitRollOutStartU: number;
 }
 
 export type ReplaySegmentKind = 'intro' | 'travel' | 'zoom-in' | 'media' | 'zoom-out' | 'finale';
@@ -299,26 +311,27 @@ function computeRouteOverview(samples: ReplayPathSample[], fallbackYaw: number):
   };
 }
 
+const CHASE_STANDOFF_M = 235;
+const CHASE_ALT_ABOVE_TRAIL_M = 135;
+const CHASE_PITCH_DEG = 63;
+
 /**
  * Computes the gimbal-smoothed drone chase camera floating smoothly behind and above the trail.
  */
 function computeChaseCamera(sample: ReplayPathSample): ReplayCameraState {
-  const standOffBehindM = 235;
-  const altitudeAboveTrailM = 135;
-  const pitch = 63; // 27° below horizontal -> beacon sits cleanly in lower-mid frame with ridges ahead
   const eyePos = offsetLatLon(
     sample.gimbalLat,
     sample.gimbalLon,
     sample.gimbalHeadingDeg + 180,
-    standOffBehindM
+    CHASE_STANDOFF_M
   );
   return {
     eyeLat: eyePos.lat,
     eyeLon: eyePos.lon,
-    eyeAltM: sample.gimbalAltM + altitudeAboveTrailM,
+    eyeAltM: sample.gimbalAltM + CHASE_ALT_ABOVE_TRAIL_M,
     groundAltM: sample.gimbalAltM,
     bearing: sample.gimbalHeadingDeg,
-    pitch,
+    pitch: CHASE_PITCH_DEG,
     roll: 0,
     vfovDeg: CHASE_VFOV_DEG,
     firstPersonWeight: 0,
@@ -350,6 +363,48 @@ function computeFirstPersonStopCamera(
     roll: Math.max(-15, Math.min(15, rollDeg)),
     vfovDeg,
     firstPersonWeight: 1,
+  };
+}
+
+/**
+ * Orbits smoothly AROUND the trail / stop anchor while blending between aerial chase-cam (0)
+ * and exact eye-level first-person stop pose (1).
+ *
+ * Because the camera eye is always placed `standOffM` behind `(anchorLat, anchorLon)` along
+ * `bearing + 180°`, the trail and stop remain squarely centered in frame throughout the entire
+ * orbit — even for 180° opposite-facing photos!
+ */
+function blendChaseAndStopCamera(
+  sample: ReplayPathSample,
+  stopCam: ReplayCameraState,
+  yawBlend: number,
+  diveBlend: number,
+  altBlend = diveBlend
+): ReplayCameraState {
+  const yb = clamp01(yawBlend);
+  const db = clamp01(diveBlend);
+  const ab = clamp01(altBlend);
+
+  const bearing = lerpAngleDeg(sample.gimbalHeadingDeg, stopCam.bearing, yb);
+  const anchorLat = lerp(sample.gimbalLat, stopCam.eyeLat, db);
+  const anchorLon = lerp(sample.gimbalLon, stopCam.eyeLon, db);
+  const standOffM = lerp(CHASE_STANDOFF_M, 0, db);
+  const eyePos =
+    standOffM > 0.01
+      ? offsetLatLon(anchorLat, anchorLon, bearing + 180, standOffM)
+      : { lat: anchorLat, lon: anchorLon };
+
+  const chaseEyeAltM = sample.gimbalAltM + CHASE_ALT_ABOVE_TRAIL_M;
+  return {
+    eyeLat: eyePos.lat,
+    eyeLon: eyePos.lon,
+    eyeAltM: lerp(chaseEyeAltM, stopCam.eyeAltM, ab),
+    groundAltM: lerp(sample.gimbalAltM, stopCam.groundAltM, db),
+    bearing,
+    pitch: lerp(CHASE_PITCH_DEG, stopCam.pitch, db),
+    roll: lerp(0, stopCam.roll, db),
+    vfovDeg: lerp(CHASE_VFOV_DEG, stopCam.vfovDeg, db),
+    firstPersonWeight: db,
   };
 }
 
@@ -494,6 +549,12 @@ export function buildReplayTimeline(
       entryStop: item,
       exitStop: item,
       stops: [item],
+      entryTurnDeg: 0,
+      exitTurnDeg: 0,
+      entryPreYaw: 0.16,
+      entryLeadM: 0,
+      exitLeadM: 0,
+      exitRollOutStartU: 0.54,
     });
   }
 
@@ -706,6 +767,58 @@ export function buildReplayTimeline(
   }
   legRails[0] = legRails[1] ?? samples;
 
+  // Compute exact incoming/outgoing turn angles, angle-adaptive durations, and velocity-matched
+  // approach/roll-out leads for every cluster so 180° opposite-facing shots orbit gracefully
+  // around the path and zoom-out always turns to see the trail BEFORE traveling forward!
+  const zoomInDurs: number[] = new Array(clusters.length);
+  const zoomOutDurs: number[] = new Array(clusters.length);
+
+  for (let c = 0; c < clusters.length; c++) {
+    const cluster = clusters[c];
+    const inRail = legRails[c] ?? samples;
+    const inSample = samplePathAtDistance(inRail, cluster.distM);
+    const entryTurnDeg = Math.abs(
+      normalizeAngle180(cluster.entryStop.startYawDeg - inSample.gimbalHeadingDeg)
+    );
+    const entryTurnFrac = clamp01(entryTurnDeg / 180);
+    cluster.entryTurnDeg = entryTurnDeg;
+    // Orbit up to 38% of the yaw turn around the path BEFORE zoom-in begins (more for 180° turns)
+    cluster.entryPreYaw = lerp(0.16, 0.38, entryTurnFrac);
+    zoomInDurs[c] = zoomInDurationSec + entryTurnFrac * 1.6;
+
+    const isLast = c >= clusters.length - 1;
+    if (!isLast) {
+      const outRail = legRails[c + 1] ?? samples;
+      const outSample = samplePathAtDistance(outRail, cluster.distM);
+      const exitTurnDeg = Math.abs(
+        normalizeAngle180(outSample.gimbalHeadingDeg - cluster.exitStop.endYawDeg)
+      );
+      const exitTurnFrac = clamp01(exitTurnDeg / 180);
+      cluster.exitTurnDeg = exitTurnDeg;
+      zoomOutDurs[c] = zoomOutDurationSec + exitTurnFrac * 1.8;
+      // Pause trail travel during zoom-out until the camera has lifted & orbited to see the trail!
+      cluster.exitRollOutStartU = lerp(0.54, 0.78, exitTurnFrac);
+    } else {
+      cluster.exitTurnDeg = 0;
+      zoomOutDurs[c] = zoomOutDurationSec;
+      cluster.exitRollOutStartU = 1;
+    }
+  }
+
+  for (let c = 1; c < clusters.length; c++) {
+    const prevCluster = clusters[c - 1];
+    const cluster = clusters[c];
+    const legDistM = Math.max(0, cluster.distM - prevCluster.distM);
+    const maxLead = legDistM * 0.18;
+
+    const rollOutDur = Math.max(0.2, (1 - prevCluster.exitRollOutStartU) * zoomOutDurs[c - 1]);
+    prevCluster.exitLeadM = Math.min(maxLead, 0.5 * travelSpeedMps * rollOutDur, 70);
+
+    // Final approach decelerates smoothly over the first 52% of zoom-in, leaving the rest for calm final orbit/dive
+    const approachDur = 0.52 * zoomInDurs[c];
+    cluster.entryLeadM = Math.min(maxLead, 0.5 * travelSpeedMps * approachDur, 85);
+  }
+
   const totalDistanceM = samples.length > 0 ? samples[samples.length - 1].distM : 0;
   const totalElapsedSec = samples.length > 0 ? samples[samples.length - 1].elapsedSec : 0;
   const overviewCamera = computeRouteOverview(samples, legRails[0]?.[0]?.gimbalHeadingDeg ?? 0);
@@ -733,7 +846,9 @@ export function buildReplayTimeline(
     if (c > 0) {
       const prevCluster = clusters[c - 1];
       const legDistM = Math.max(0, cluster.distM - prevCluster.distM);
-      const travelSec = Math.max(1.4, Math.min(28, legDistM / travelSpeedMps));
+      // Give short legs with large upcoming turns extra breathing time so pre-orbit stays unhurried
+      const minTravelSec = 1.6 + clamp01(cluster.entryTurnDeg / 180) * 1.6;
+      const travelSec = Math.max(minTravelSec, Math.min(28, legDistM / travelSpeedMps));
       segments.push({
         id: `travel-${c}`,
         kind: 'travel',
@@ -746,16 +861,17 @@ export function buildReplayTimeline(
       cursor += travelSec;
     }
 
+    const zInDur = zoomInDurs[c] ?? zoomInDurationSec;
     segments.push({
       id: `zoom-in-${c}`,
       kind: 'zoom-in',
       startSec: cursor,
-      endSec: cursor + zoomInDurationSec,
+      endSec: cursor + zInDur,
       clusterIndex: c,
       fromDistM: cluster.distM,
       toDistM: cluster.distM,
     });
-    cursor += zoomInDurationSec;
+    cursor += zInDur;
 
     for (let s = 0; s < cluster.stops.length; s++) {
       const stop = cluster.stops[s];
@@ -779,16 +895,17 @@ export function buildReplayTimeline(
       cursor += stop.mediaDurationSec;
     }
 
+    const zOutDur = zoomOutDurs[c] ?? zoomOutDurationSec;
     segments.push({
       id: `zoom-out-${c}`,
       kind: 'zoom-out',
       startSec: cursor,
-      endSec: cursor + zoomOutDurationSec,
+      endSec: cursor + zOutDur,
       clusterIndex: c,
       fromDistM: cluster.distM,
       toDistM: cluster.distM,
     });
-    cursor += zoomOutDurationSec;
+    cursor += zOutDur;
   }
 
   // 3. Finale pull-out to full-trail 3D overview + summary card
@@ -838,24 +955,13 @@ function easeOutQuad(t: number): number {
 
 /**
  * Cubic Hermite ease on [0, 1] with initial slope `m0` (0 <= m0 <= 1.5) and zero end slope.
- * Provides exact C1 velocity continuity out of a pre-banked approach while landing gently at 1.
+ * Provides exact C1 velocity continuity out of a pre-orbited approach while landing gently at 1.
  */
 function hermiteSmoothEnd(t: number, m0: number): number {
   const u = clamp01(t);
   const u2 = u * u;
   const u3 = u2 * u;
   return (m0 - 2) * u3 + (3 - 2 * m0) * u2 + m0 * u;
-}
-
-function computeLegLeadDistances(prevDistM: number, nextDistM: number): {
-  exitLeadM: number;
-  entryLeadM: number;
-} {
-  const legDistM = Math.max(0, nextDistM - prevDistM);
-  // Reserve up to 20% (max 85 m) of each leg for smooth lift-and-glide roll-out
-  // and smooth approach-and-dive roll-in so velocity never hits a hard wall!
-  const lead = Math.min(legDistM * 0.2, 85);
-  return { exitLeadM: lead, entryLeadM: lead };
 }
 
 /**
@@ -882,8 +988,6 @@ export function evaluateReplayFrame(
   const u = clamp01((timeSec - seg.startSec) / segSpan);
   const cluster = plan.clusters[seg.clusterIndex] ?? plan.clusters[0];
   const prevCluster = seg.clusterIndex > 0 ? plan.clusters[seg.clusterIndex - 1] : null;
-  const nextCluster =
-    seg.clusterIndex < plan.clusters.length - 1 ? plan.clusters[seg.clusterIndex + 1] : null;
   const isLastCluster = seg.clusterIndex >= plan.clusters.length - 1;
 
   let camera = plan.overviewCamera;
@@ -915,19 +1019,20 @@ export function evaluateReplayFrame(
 
   let activeStopNumber: number | null = cluster?.entryStop.stopNumber ?? null;
 
-  // Helper: anticipation pre-blend fraction at the seam between travel/intro -> zoom-in (0.14)
-  const ENTRY_PREBLEND = 0.14;
+  // Dive anticipation pre-blend at the travel/intro -> zoom-in seam (yaw pre-orbits further on big turns!)
+  const ENTRY_PRE_DIVE = 0.14;
 
   if (seg.kind === 'intro') {
     traveledDistM = 0;
     const rail = plan.legRails[0] ?? plan.samples;
     const firstSample = samplePathAtDistance(rail, 0);
-    const baseChase = computeChaseCamera(firstSample);
     const entry = cluster?.entryStop;
-    // Gently pre-bank toward Stop #1 near the end of intro so intro -> zoom-in flows seamlessly
+    const preYaw = cluster?.entryPreYaw ?? 0.16;
+    const preW = easeInQuad(clamp01((u - 0.4) / 0.6));
+    // Gently orbit around the trail start toward Stop #1 near the end of intro
     const seamCam = entry
-      ? lerpCamera(
-          baseChase,
+      ? blendChaseAndStopCamera(
+          firstSample,
           computeFirstPersonStopCamera(
             entry.lat,
             entry.lon,
@@ -937,27 +1042,31 @@ export function evaluateReplayFrame(
             entry.rollDeg,
             entry.vfovDeg
           ),
-          ENTRY_PREBLEND * easeInQuad(clamp01((u - 0.45) / 0.55))
+          preYaw * preW,
+          ENTRY_PRE_DIVE * preW
         )
-      : baseChase;
+      : computeChaseCamera(firstSample);
     camera = lerpCamera(plan.overviewCamera, seamCam, easeInOutSine(u));
     hudOpacity = lerp(0.85, 1, easeOutCubic(clamp01(u / 0.45)));
   } else if (seg.kind === 'travel') {
-    // Travel seamlessly bridges the lift roll-out of prevCluster to the dive roll-in of cluster
-    const { exitLeadM, entryLeadM } = computeLegLeadDistances(seg.fromDistM, seg.toDistM);
+    // Travel seamlessly bridges the post-turn roll-out of prevCluster to the approach roll-in of cluster
+    const exitLeadM = prevCluster?.exitLeadM ?? 0;
+    const entryLeadM = cluster?.entryLeadM ?? 0;
     const travelStartDist = seg.fromDistM + exitLeadM;
     const travelEndDist = Math.max(travelStartDist, seg.toDistM - entryLeadM);
     traveledDistM = lerp(travelStartDist, travelEndDist, u);
 
     const rail = plan.legRails[seg.clusterIndex] ?? plan.samples;
     const sample = samplePathAtDistance(rail, traveledDistM);
-    let flowCam = computeChaseCamera(sample);
 
-    // Gentle anticipation pre-bank during the final ~1.25s of travel so the camera begins curving
-    // smoothly toward the upcoming stop's orientation BEFORE zoom-in even starts!
-    const preBankWindowFrac = Math.min(0.45, 1.25 / segSpan);
-    if (cluster && preBankWindowFrac > 0.01 && u > 1 - preBankWindowFrac) {
-      const w = easeInQuad(clamp01((u - (1 - preBankWindowFrac)) / preBankWindowFrac));
+    // Pre-orbit smoothly AROUND the trail path during the final ~1.6–3.4s of travel so the trail
+    // stays centered on camera while swinging gracefully toward opposite-facing stops!
+    const turnFrac = cluster ? clamp01(cluster.entryTurnDeg / 180) : 0;
+    const preOrbitSec = lerp(1.6, 3.4, turnFrac);
+    const preOrbitWindowFrac = Math.min(0.6, preOrbitSec / segSpan);
+
+    if (cluster && preOrbitWindowFrac > 0.01 && u > 1 - preOrbitWindowFrac) {
+      const w = easeInQuad(clamp01((u - (1 - preOrbitWindowFrac)) / preOrbitWindowFrac));
       const entry = cluster.entryStop;
       const entryFp = computeFirstPersonStopCamera(
         entry.lat,
@@ -968,22 +1077,26 @@ export function evaluateReplayFrame(
         entry.rollDeg,
         entry.vfovDeg
       );
-      flowCam = lerpCamera(flowCam, entryFp, ENTRY_PREBLEND * w);
+      camera = blendChaseAndStopCamera(
+        sample,
+        entryFp,
+        cluster.entryPreYaw * w,
+        ENTRY_PRE_DIVE * w
+      );
+    } else {
+      camera = computeChaseCamera(sample);
     }
 
-    camera = flowCam;
     hudOpacity = 1;
   } else if (seg.kind === 'zoom-in' && cluster) {
-    // Continue gliding the final approach roll-in distance smoothly onto the stop during the first 70% of zoom-in!
-    const entryLeadM = prevCluster
-      ? computeLegLeadDistances(prevCluster.distM, cluster.distM).entryLeadM
-      : 0;
-    const approachFrac = easeOutQuad(clamp01(u / 0.7));
+    // Decelerate smoothly onto the stop during the first 52% of zoom-in, then hold at the stop
+    // while completing the final graceful orbit & descent into exact GPS eye level!
+    const entryLeadM = cluster.entryLeadM;
+    const approachFrac = easeOutQuad(clamp01(u / 0.52));
     traveledDistM = lerp(cluster.distM - entryLeadM, cluster.distM, approachFrac);
 
     const rail = plan.legRails[seg.clusterIndex] ?? plan.samples;
     const sample = samplePathAtDistance(rail, traveledDistM);
-    const dynamicChase = computeChaseCamera(sample);
     const entry = cluster.entryStop;
     const toCam = computeFirstPersonStopCamera(
       entry.lat,
@@ -995,15 +1108,13 @@ export function evaluateReplayFrame(
       entry.vfovDeg
     );
 
-    // Continue seamlessly from ENTRY_PREBLEND -> 1.0 with C1-matched Hermite swoop!
-    // Altitude glides down slightly ahead of pitch lock (m0 = 0.75 vs 0.52) with zero velocity at landing.
-    const sweep = lerp(ENTRY_PREBLEND, 1, hermiteSmoothEnd(u, 0.52));
-    const altSweep = lerp(ENTRY_PREBLEND, 1, hermiteSmoothEnd(u, 0.75));
-    const baseBlend = lerpCamera(dynamicChase, toCam, sweep);
-    camera = {
-      ...baseBlend,
-      eyeAltM: lerp(dynamicChase.eyeAltM, toCam.eyeAltM, altSweep),
-    };
+    // Continue smoothly from (entryPreYaw, ENTRY_PRE_DIVE) -> (1, 1) around the trail/stop anchor!
+    const turnFrac = clamp01(cluster.entryTurnDeg / 180);
+    const yawM0 = lerp(0.62, 1.15, turnFrac);
+    const yawSweep = lerp(cluster.entryPreYaw, 1, hermiteSmoothEnd(u, yawM0));
+    const diveSweep = lerp(ENTRY_PRE_DIVE, 1, hermiteSmoothEnd(u, 0.52));
+    const altSweep = lerp(ENTRY_PRE_DIVE, 1, hermiteSmoothEnd(u, 0.72));
+    camera = blendChaseAndStopCamera(sample, toCam, yawSweep, diveSweep, altSweep);
 
     // Light up the directional FOV orientation cone as we swoop in, softening right at eye level
     const coneIn = easeOutCubic(clamp01((u - 0.08) / 0.34));
@@ -1088,28 +1199,35 @@ export function evaluateReplayFrame(
       exit.vfovDeg
     );
 
-    // Begin gliding smoothly forward along the next trail leg WHILE lifting out of the stop
-    // so zoom-out flows straight into travel with zero pause or velocity jerk!
-    const exitLeadM =
-      !isLastCluster && nextCluster
-        ? computeLegLeadDistances(cluster.distM, nextCluster.distM).exitLeadM
-        : 0;
-    const rollOutFrac = easeInQuad(clamp01((u - 0.28) / 0.72));
-    traveledDistM = lerp(cluster.distM, cluster.distM + exitLeadM, rollOutFrac);
+    const exitTurnFrac = clamp01(cluster.exitTurnDeg / 180);
+    // Keep the trail beacon PAUSED at the stop until the camera has lifted & orbited around
+    // to clearly see the outgoing trail ahead, THEN smoothly accelerate into travel!
+    const rollOutStartU = cluster.exitRollOutStartU;
+    const rollOutSpan = Math.max(0.05, 1 - rollOutStartU);
+    const rollOutFrac = isLastCluster ? 0 : easeInQuad(clamp01((u - rollOutStartU) / rollOutSpan));
+    traveledDistM = lerp(cluster.distM, cluster.distM + cluster.exitLeadM, rollOutFrac);
 
     const nextRail = plan.legRails[seg.clusterIndex + 1] ?? plan.samples;
     const sample = samplePathAtDistance(nextRail, traveledDistM);
-    const nextCam = isLastCluster
-      ? lerpCamera(fromCam, plan.overviewCamera, 0.38)
-      : computeChaseCamera(sample);
 
-    // Phase A (u: 0 -> 0.34): dissolve media out revealing the exact 3D end orientation
-    // Phase B (u: 0.16 -> 1.0): smoothly lift & arc straight into the moving chase-cam!
-    const mediaFadeOut = 1 - easeInOutCubic(clamp01(u / 0.34));
-    const camProgress = easeInOutSine(clamp01((u - 0.16) / 0.84));
-    camera = lerpCamera(fromCam, nextCam, camProgress);
+    // Phase A: dissolve media cleanly (~0.62s max) revealing the exact 3D end orientation
+    const mediaFadeEndU = Math.min(0.34, 0.65 / segSpan);
+    const mediaFadeOut = 1 - easeInOutCubic(clamp01(u / mediaFadeEndU));
 
-    const coneFadeOut = 1 - easeInOutCubic(clamp01((u - 0.28) / 0.5));
+    if (isLastCluster) {
+      const nextCam = lerpCamera(fromCam, plan.overviewCamera, 0.38);
+      const camProgress = easeInOutSine(clamp01((u - 0.14) / 0.86));
+      camera = lerpCamera(fromCam, nextCam, camProgress);
+    } else {
+      // Phase B: lift out AND orbit around the stop so yaw finishes facing the trail by rollOutStartU!
+      const liftStartU = 0.12;
+      const yawEndU = Math.max(0.76, Math.min(0.92, rollOutStartU + 0.04));
+      const yawDone = easeInOutSine(clamp01((u - liftStartU) / Math.max(0.2, yawEndU - liftStartU)));
+      const diveDone = easeInOutSine(clamp01((u - liftStartU) / (1 - liftStartU)));
+      camera = blendChaseAndStopCamera(sample, fromCam, 1 - yawDone, 1 - diveDone, 1 - diveDone);
+    }
+
+    const coneFadeOut = 1 - easeInOutCubic(clamp01((u - 0.24) / Math.max(0.35, 0.5 - exitTurnFrac * 0.1)));
     fovCone = {
       visible: coneFadeOut > 0.01,
       lat: exit.lat,
@@ -1133,8 +1251,8 @@ export function evaluateReplayFrame(
       };
     }
 
-    hudOpacity = isLastCluster ? 0 : easeOutCubic(clamp01((u - 0.4) / 0.45));
-    beaconVisible = u > 0.36;
+    hudOpacity = isLastCluster ? 0 : easeOutCubic(clamp01((u - 0.36) / 0.42));
+    beaconVisible = u > 0.34;
     activeStopNumber = exit.stopNumber;
   } else if (seg.kind === 'finale') {
     traveledDistM = plan.totalDistanceM;

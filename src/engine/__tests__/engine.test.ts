@@ -837,6 +837,75 @@ describe('DEM horizon synthesis, line-of-sight, skyline matcher & trail router',
     expect(mp4Meta.width).toBe(1080);
     expect(mp4Meta.height).toBe(1920);
   });
+
+  it('orbits around the path before opposite-facing stops and waits to travel on zoom-out until facing the trail', () => {
+    const dem = createGranCanariaSyntheticDem();
+    const graph = createGranCanariaDemoTrailGraph();
+    const base = GRAN_CANARIA_DEMO_VIEWPOINTS;
+
+    // Leg 0 -> 1 travels ~106 deg (ESE). Make Stop 1 exit facing ~286 deg (180 deg opposite!)
+    // and Stop 2 entry facing ~286 deg (180 deg opposite incoming leg 0->1!).
+    const stop1: Viewpoint = {
+      ...base[0],
+      id: 'opp-1',
+      source: 'photo',
+      durationSec: 1,
+      recordedAt: '2026-12-27T11:00:00Z',
+      calibration: { ...base[0].calibration, startYawDeg: 286, linearSweepDeg: 0, keyframes: [] },
+    };
+    const stop2: Viewpoint = {
+      ...base[1],
+      id: 'opp-2',
+      source: 'photo',
+      durationSec: 1,
+      recordedAt: '2026-12-27T11:45:00Z',
+      calibration: { ...base[1].calibration, startYawDeg: 286, linearSweepDeg: 0, keyframes: [] },
+    };
+
+    const route = reconstructHikeRoute([stop1, stop2], graph, dem, { snapToTrails: true });
+    const plan = buildReplayTimeline([stop1, stop2], route);
+
+    // 1. Angle-adaptive durations give >3.0s for large ~140-180° turns (much calmer than 1.8-2.0s)
+    const zoomOut0 = plan.segments.find((s) => s.id === 'zoom-out-0')!;
+    const zoomIn1 = plan.segments.find((s) => s.id === 'zoom-in-1')!;
+    expect(zoomOut0.endSec - zoomOut0.startSec).toBeGreaterThan(3.0);
+    expect(zoomIn1.endSec - zoomIn1.startSec).toBeGreaterThan(3.0);
+
+    // 2. During zoom-out of opposite-facing Stop 1, trail travel stays PAUSED while turning around,
+    //    and by the time travel starts, camera bearing is already aligned facing down the outgoing trail!
+    const fMidZoomOut = evaluateReplayFrame(
+      plan,
+      zoomOut0.startSec + (zoomOut0.endSec - zoomOut0.startSec) * 0.6
+    );
+    expect(fMidZoomOut.traveledDistM).toBeCloseTo(plan.clusters[0].distM, 1);
+
+    const rollStartSec =
+      zoomOut0.startSec + (zoomOut0.endSec - zoomOut0.startSec) * plan.clusters[0].exitRollOutStartU;
+    const fAtRollStart = evaluateReplayFrame(plan, rollStartSec);
+    const outgoingTrailHeading = plan.legRails[1][0].gimbalHeadingDeg;
+    const angleDiff = (a: number, b: number) => {
+      let d = (b - a) % 360;
+      if (d > 180) d -= 360;
+      if (d < -180) d += 360;
+      return Math.abs(d);
+    };
+    expect(angleDiff(fAtRollStart.camera.bearing, outgoingTrailHeading)).toBeLessThan(12);
+
+    // 3. Near the end of travel-1 approaching opposite-facing Stop 2, camera has already pre-orbited
+    //    around the trail path (>45° turned toward Stop 2) while keeping the camera looking straight at the path!
+    const travel1 = plan.segments.find((s) => s.id === 'travel-1')!;
+    const fPreOrbitEnd = evaluateReplayFrame(plan, travel1.endSec - 0.02);
+    const incomingHeading = plan.legRails[1][plan.legRails[1].length - 1].gimbalHeadingDeg;
+    expect(angleDiff(fPreOrbitEnd.camera.bearing, incomingHeading)).toBeGreaterThan(45);
+    // Bearing from camera eye to the trail beacon matches camera bearing (trail stays centered on screen!)
+    const dLat = fPreOrbitEnd.beacon.lat - fPreOrbitEnd.camera.eyeLat;
+    const dLon =
+      (fPreOrbitEnd.beacon.lon - fPreOrbitEnd.camera.eyeLon) *
+      Math.cos((fPreOrbitEnd.beacon.lat * Math.PI) / 180);
+    const eyeToTrailBearing = ((Math.atan2(dLon, dLat) * 180) / Math.PI + 360) % 360;
+    expect(angleDiff(fPreOrbitEnd.camera.bearing, eyeToTrailBearing)).toBeLessThan(20);
+  });
 });
+
 
 
