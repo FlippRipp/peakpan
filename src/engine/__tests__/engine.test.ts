@@ -779,5 +779,64 @@ describe('DEM horizon synthesis, line-of-sight, skyline matcher & trail router',
     const fZoomInEnd = evaluateReplayFrame(plan, zoomIn1.endSec - 0.01);
     expect(fZoomInEnd.traveledDistM).toBeGreaterThan(fZoomInStart.traveledDistM + 20);
   });
+
+  it('extracts orientation-adjusted photo and video dimensions directly from JPEG SOF and MP4 tkhd headers', () => {
+    // 1. Portrait Pixel JPEG: SOF0 coded 4080x3072 + EXIF Orientation=6 (90 deg CW) -> 3072x4080
+    const jpg = new ArrayBuffer(128);
+    const jv = new DataView(jpg);
+    const jb = new Uint8Array(jpg);
+    jv.setUint16(0, 0xffd8); // SOI
+    // APP1 Exif (len = 46 -> bytes 2..49)
+    jv.setUint16(2, 0xffe1);
+    jv.setUint16(4, 46);
+    jb.set([0x45, 0x78, 0x69, 0x66, 0x00, 0x00], 6); // "Exif\0\0"
+    const tiff = 12;
+    jv.setUint16(tiff, 0x4949); // little-endian
+    jv.setUint16(tiff + 2, 42, true);
+    jv.setUint32(tiff + 4, 8, true); // IFD0 at tiff+8
+    jv.setUint16(tiff + 8, 1, true); // 1 entry: Orientation = 6
+    jv.setUint16(tiff + 10, 0x0112, true);
+    jv.setUint16(tiff + 12, 3, true); // SHORT
+    jv.setUint32(tiff + 14, 1, true);
+    jv.setUint16(tiff + 18, 6, true);
+    // SOF0 marker at offset 50: precision(1) + height(3072) + width(4080)
+    jv.setUint16(50, 0xffc0);
+    jv.setUint16(52, 11);
+    jb[54] = 8;
+    jv.setUint16(55, 3072);
+    jv.setUint16(57, 4080);
+
+    const exifMeta = parseJpegExifBuffer(jpg);
+    expect(exifMeta.width).toBe(3072);
+    expect(exifMeta.height).toBe(4080);
+
+    // 2. Portrait Pixel MP4: moov -> trak -> tkhd with coded 1920x1080 and 90 deg rotation matrix (a=0, b=1) -> 1080x1920
+    const tkhdLen = 92; // 8-byte box header + 84-byte v0 payload
+    const trakLen = 8 + tkhdLen;
+    const moovLen = 8 + trakLen;
+    const mp4 = new ArrayBuffer(moovLen);
+    const mv = new DataView(mp4);
+    const mb = new Uint8Array(mp4);
+    const putFourCC = (off: number, s: string) => {
+      for (let i = 0; i < 4; i++) mb[off + i] = s.charCodeAt(i);
+    };
+    mv.setUint32(0, moovLen);
+    putFourCC(4, 'moov');
+    mv.setUint32(8, trakLen);
+    putFourCC(12, 'trak');
+    mv.setUint32(16, tkhdLen);
+    putFourCC(20, 'tkhd');
+    // payloadStart = 24; v0 commonStart = 24 + 24 = 48
+    const common = 48;
+    mv.setInt32(common + 16, 0); // matrix a = 0
+    mv.setInt32(common + 20, 65536); // matrix b = 1.0 (90 deg rotation)
+    mv.setUint32(common + 52, 1920 * 65536); // coded width = 1920
+    mv.setUint32(common + 56, 1080 * 65536); // coded height = 1080
+
+    const mp4Meta = parseMp4MoovBuffer(mp4);
+    expect(mp4Meta.width).toBe(1080);
+    expect(mp4Meta.height).toBe(1920);
+  });
 });
+
 

@@ -115,6 +115,22 @@ export function parseMp4MoovBuffer(buffer: ArrayBuffer): Mp4VideoMetadata {
             result.creationTime = new Date((creationSec - 2082844800) * 1000).toISOString();
           }
         }
+      } else if (type === 'tkhd' && payloadEnd - payloadStart >= 84) {
+        const version = view.getUint8(payloadStart);
+        const commonStart = payloadStart + (version === 1 ? 36 : 24);
+        if (commonStart + 60 <= payloadEnd) {
+          // Display transform matrix [a, b, u, c, d, v, x, y, w] starts at commonStart + 16
+          const matA = view.getInt32(commonStart + 16) / 65536;
+          const matB = view.getInt32(commonStart + 20) / 65536;
+          const rawW = Math.round(view.getUint32(commonStart + 52) / 65536);
+          const rawH = Math.round(view.getUint32(commonStart + 56) / 65536);
+          if (rawW > 0 && rawH > 0) {
+            // 90° / 270° rotated portrait videos (e.g. Pixel vertical pans) have |b| > |a|
+            const rotated90 = Math.abs(matB) > Math.abs(matA);
+            result.width = rotated90 ? rawH : rawW;
+            result.height = rotated90 ? rawW : rawH;
+          }
+        }
       } else if (type === '\u00a9xyz') {
         // QuickTime / Android / Google Pixel GPS box: 2-byte length + 2-byte lang + ISO6709 string
         if (payloadEnd - payloadStart >= 6) {

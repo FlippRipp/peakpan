@@ -103,6 +103,8 @@ async function predecodePhotoAsset(
   canvas.height = th;
   const ctx = canvas.getContext('2d');
   if (!ctx) {
+    canvas.width = 0;
+    canvas.height = 0;
     return { url: sourceUrl, objectUrl: false, warmImg: rawImg };
   }
   ctx.imageSmoothingEnabled = true;
@@ -112,9 +114,14 @@ async function predecodePhotoAsset(
   const blob = await new Promise<Blob | null>((resolve) =>
     canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.92)
   );
+  canvas.width = 0;
+  canvas.height = 0;
+
   if (!blob) {
     return { url: sourceUrl, objectUrl: false, warmImg: rawImg };
   }
+  // Release the huge 12-50MP decoded bitmap immediately now that we have the <=1920px JPEG blob
+  rawImg.src = '';
 
   const blobUrl = URL.createObjectURL(blob);
   const warmImg = new Image();

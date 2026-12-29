@@ -435,7 +435,7 @@ async function handleLocalMediaThumb(req, res, reqUrl) {
     let fh;
     try {
       fh = await fs.open(realTarget, 'r');
-      const head = Buffer.alloc(131072);
+      const head = Buffer.alloc(262144);
       const { bytesRead } = await fh.read(head, 0, head.length, 0);
       const thumb = extractEmbeddedJpegThumbnail(head.subarray(0, bytesRead));
       if (thumb) {

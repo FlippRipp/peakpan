@@ -116,55 +116,126 @@ function formatTime(sec: number): string {
 function probeVideoDimensions(url: string): Promise<{ duration: number; width: number; height: number }> {
   return new Promise((resolve) => {
     const v = document.createElement('video');
-    v.src = url;
+    let settled = false;
+    const done = (result: { duration: number; width: number; height: number }) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      v.onloadedmetadata = null;
+      v.onerror = null;
+      try {
+        v.pause();
+        v.removeAttribute('src');
+        v.load();
+      } catch {
+        // ignore cleanup errors
+      }
+      resolve(result);
+    };
+    const timer = window.setTimeout(() => done({ duration: 12, width: 1920, height: 1080 }), 4500);
     v.preload = 'metadata';
     v.muted = true;
-    v.onloadedmetadata = () => {
-      resolve({
+    v.onloadedmetadata = () =>
+      done({
         duration: Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 12,
         width: v.videoWidth || 1920,
         height: v.videoHeight || 1080,
       });
-      v.src = '';
-    };
-    v.onerror = () => {
-      resolve({ duration: 12, width: 1920, height: 1080 });
-      v.src = '';
-    };
+    v.onerror = () => done({ duration: 12, width: 1920, height: 1080 });
+    v.src = url;
   });
 }
 
 function probeImageDimensions(url: string): Promise<{ width: number; height: number }> {
   return new Promise((resolve) => {
     const img = new Image();
-    img.onload = () => resolve({ width: img.naturalWidth || 4000, height: img.naturalHeight || 3000 });
-    img.onerror = () => resolve({ width: 4000, height: 3000 });
+    let settled = false;
+    const done = (result: { width: number; height: number }) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      img.onload = null;
+      img.onerror = null;
+      img.src = '';
+      resolve(result);
+    };
+    const timer = window.setTimeout(() => done({ width: 4000, height: 3000 }), 4500);
+    img.onload = () => done({ width: img.naturalWidth || 4000, height: img.naturalHeight || 3000 });
+    img.onerror = () => done({ width: 4000, height: 3000 });
     img.src = url;
   });
 }
 
-function captureImageDataFromUrl(url: string, targetWidth = 360): Promise<ImageData | null> {
+/**
+ * Decodes a photo directly at tiny `targetWidth` (~360px) using Skia's subsampled
+ * `createImageBitmap(blob, { resizeWidth })` so 12-50MP Pixel JPEGs take <1MB instead of 50-200MB RAM.
+ */
+async function captureImageDataFromUrl(url: string, targetWidth = 360): Promise<ImageData | null> {
+  if (typeof createImageBitmap === 'function') {
+    let bitmap: ImageBitmap | null = null;
+    const off = document.createElement('canvas');
+    try {
+      const res = await fetch(url);
+      if (res.ok) {
+        const blob = await res.blob();
+        bitmap = await createImageBitmap(blob, {
+          resizeWidth: targetWidth,
+          resizeQuality: 'low',
+        });
+        const w = Math.max(32, bitmap.width);
+        const h = Math.max(32, bitmap.height);
+        off.width = w;
+        off.height = h;
+        const ctx = off.getContext('2d', { willReadFrequently: true });
+        if (ctx) {
+          ctx.drawImage(bitmap, 0, 0, w, h);
+          return ctx.getImageData(0, 0, w, h);
+        }
+      }
+    } catch {
+      // Fall back to standard Image path below
+    } finally {
+      bitmap?.close();
+      off.width = 0;
+      off.height = 0;
+    }
+  }
+
   return new Promise((resolve) => {
     const img = new Image();
-    img.onload = () => {
-      if (!img.naturalWidth || !img.naturalHeight) {
-        resolve(null);
-        return;
-      }
-      const w = Math.min(targetWidth, img.naturalWidth);
-      const h = Math.max(96, Math.round((w * img.naturalHeight) / img.naturalWidth));
-      const off = document.createElement('canvas');
-      off.width = w;
-      off.height = h;
-      const ctx = off.getContext('2d', { willReadFrequently: true });
-      if (!ctx) {
-        resolve(null);
-        return;
-      }
-      ctx.drawImage(img, 0, 0, w, h);
-      resolve(ctx.getImageData(0, 0, w, h));
+    const off = document.createElement('canvas');
+    const cleanup = () => {
+      img.onload = null;
+      img.onerror = null;
+      img.src = '';
+      off.width = 0;
+      off.height = 0;
     };
-    img.onerror = () => resolve(null);
+    img.onload = () => {
+      try {
+        if (!img.naturalWidth || !img.naturalHeight) {
+          resolve(null);
+          return;
+        }
+        const w = Math.min(targetWidth, img.naturalWidth);
+        const h = Math.max(96, Math.round((w * img.naturalHeight) / img.naturalWidth));
+        off.width = w;
+        off.height = h;
+        const ctx = off.getContext('2d', { willReadFrequently: true });
+        if (!ctx) {
+          resolve(null);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, w, h);
+        resolve(ctx.getImageData(0, 0, w, h));
+      } finally {
+        cleanup();
+      }
+    };
+    img.onerror = () => {
+      cleanup();
+      resolve(null);
+    };
     img.src = url;
   });
 }
@@ -718,6 +789,9 @@ export default function App() {
           label: `Processing ${i + 1} of ${total}`,
           detail: `Ready: ${vp.name}`,
         });
+
+        // Give Android Chrome / MediaCodec a brief breathing window to reclaim native GPU/video buffers
+        await new Promise((r) => window.setTimeout(r, 60));
       }
 
       setSkylineSamplesVersion((v) => v + 1);
@@ -751,6 +825,21 @@ export default function App() {
       try {
         const added: Viewpoint[] = [];
         const fallbackLoc = activeViewpoint?.location ?? { lat: 27.9685, lon: -15.6114, alt: 1813 };
+        let elevFieldCache: ElevationField | null = null;
+        let elevCacheOrigin: { lat: number; lon: number } | null = null;
+
+        const getGroundAlt = async (lat: number, lon: number): Promise<number> => {
+          if (
+            !elevFieldCache ||
+            !elevCacheOrigin ||
+            Math.abs(elevCacheOrigin.lat - lat) > 0.08 ||
+            Math.abs(elevCacheOrigin.lon - lon) > 0.08
+          ) {
+            elevFieldCache = await loadElevationField(lat, lon, 11, 1);
+            elevCacheOrigin = { lat, lon };
+          }
+          return Math.round(elevFieldCache.sampleElevation(lat, lon));
+        };
 
         for (let idx = 0; idx < list.length; idx++) {
           const file = list[idx];
@@ -764,17 +853,20 @@ export default function App() {
           const baseName = file.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ');
 
           if (isVideo) {
-            const [meta, dims] = await Promise.all([
-              extractMp4Metadata(file).catch(() => ({} as Awaited<ReturnType<typeof extractMp4Metadata>>)),
-              probeVideoDimensions(objectUrl),
-            ]);
+            const meta = await extractMp4Metadata(file).catch(
+              () => ({} as Awaited<ReturnType<typeof extractMp4Metadata>>)
+            );
+            // Only open a <video> decoder probe if MP4 moov header lacked width/height/duration
+            const dims =
+              meta.width && meta.height && meta.durationSec && meta.durationSec > 0
+                ? { width: meta.width, height: meta.height, duration: meta.durationSec }
+                : await probeVideoDimensions(objectUrl);
 
             const hasGps = Boolean(meta.location);
             const loc = meta.location ?? { ...fallbackLoc };
 
             if (hasGps && (!loc.alt || Math.abs(loc.alt) < 1)) {
-              const field = await loadElevationField(loc.lat, loc.lon, 11, 1);
-              loc.alt = Math.round(field.sampleElevation(loc.lat, loc.lon));
+              loc.alt = await getGroundAlt(loc.lat, loc.lon);
             }
 
             const videoHfov = defaultVideoHfovDeg(dims.width, dims.height);
@@ -811,17 +903,20 @@ export default function App() {
               },
             });
           } else {
-            const [exif, dims] = await Promise.all([
-              extractPhotoExif(file).catch(() => ({} as Awaited<ReturnType<typeof extractPhotoExif>>)),
-              probeImageDimensions(objectUrl),
-            ]);
+            const exif = await extractPhotoExif(file).catch(
+              () => ({} as Awaited<ReturnType<typeof extractPhotoExif>>)
+            );
+            // Skip decoding full 12-50MP bitmap when JPEG SOF/EXIF already gave exact dimensions
+            const dims =
+              exif.width && exif.height
+                ? { width: exif.width, height: exif.height }
+                : await probeImageDimensions(objectUrl);
 
             const hasGps = Boolean(exif.location);
             const loc = exif.location ?? { ...fallbackLoc };
 
             if (hasGps && (!loc.alt || Math.abs(loc.alt) < 1)) {
-              const field = await loadElevationField(loc.lat, loc.lon, 11, 1);
-              loc.alt = Math.round(field.sampleElevation(loc.lat, loc.lon));
+              loc.alt = await getGroundAlt(loc.lat, loc.lon);
             }
 
             const photoHfov = computeHorizontalFovDeg(
@@ -874,7 +969,7 @@ export default function App() {
           viewpoints: repairedAdded,
           repairedIds,
           inferredUnplacedIds,
-        } = repairBrokenGpsStops(anchorAndSortViewpoints(added));
+        } = repairBrokenGpsStops(anchorAndSortViewpoints(added), elevFieldCache);
 
         // Process all videos & photos upfront so clicking any stop later is instant!
         const processed = await preprocessViewpointsBatch(repairedAdded);
@@ -886,7 +981,7 @@ export default function App() {
             prev.length === 0 || (onlyDemos && placedStops.length >= 1)
               ? processed
               : [...prev, ...processed];
-          return repairBrokenGpsStops(anchorAndSortViewpoints(merged)).viewpoints;
+          return repairBrokenGpsStops(anchorAndSortViewpoints(merged), elevFieldCache).viewpoints;
         });
 
         const firstStop = placedStops[0] ?? processed[0];
@@ -969,12 +1064,14 @@ export default function App() {
           const baseName = item.displayName.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ');
 
           if (item.kind === 'video') {
-            const [meta, dims] = await Promise.all([
-              extractMp4MetadataFromUrl(url, item.size).catch(
-                () => ({} as Awaited<ReturnType<typeof extractMp4MetadataFromUrl>>)
-              ),
-              probeVideoDimensions(url),
-            ]);
+            const meta = await extractMp4MetadataFromUrl(url, item.size).catch(
+              () => ({} as Awaited<ReturnType<typeof extractMp4MetadataFromUrl>>)
+            );
+            // Skip opening a <video> decoder during header scan when MP4 moov already gave dimensions & duration
+            const dims =
+              meta.width && meta.height && meta.durationSec && meta.durationSec > 0
+                ? { width: meta.width, height: meta.height, duration: meta.durationSec }
+                : await probeVideoDimensions(url);
 
             const hasGps = Boolean(meta.location);
             const loc = meta.location ? { ...meta.location } : { ...fallbackLoc };
@@ -1016,12 +1113,14 @@ export default function App() {
               },
             });
           } else {
-            const [exif, dims] = await Promise.all([
-              extractPhotoExifFromUrl(url, item.size).catch(
-                () => ({} as Awaited<ReturnType<typeof extractPhotoExifFromUrl>>)
-              ),
-              probeImageDimensions(url),
-            ]);
+            const exif = await extractPhotoExifFromUrl(url, item.size).catch(
+              () => ({} as Awaited<ReturnType<typeof extractPhotoExifFromUrl>>)
+            );
+            // Skip decoding full 12-50MP bitmap when JPEG SOF/EXIF already gave exact dimensions
+            const dims =
+              exif.width && exif.height
+                ? { width: exif.width, height: exif.height }
+                : await probeImageDimensions(url);
 
             const hasGps = Boolean(exif.location);
             const loc = exif.location ? { ...exif.location } : { ...fallbackLoc };
@@ -1280,18 +1379,8 @@ export default function App() {
     if (activeViewpoint.source === 'photo' && activeViewpoint.imageUrl) {
       autoAlignedIdsRef.current.add(vpId);
       let cancelled = false;
-      const img = new Image();
-      img.onload = () => {
-        if (cancelled || !img.naturalWidth || !img.naturalHeight) return;
-        const w = Math.min(360, img.naturalWidth);
-        const h = Math.max(96, Math.round((w * img.naturalHeight) / img.naturalWidth));
-        const off = document.createElement('canvas');
-        off.width = w;
-        off.height = h;
-        const ctx = off.getContext('2d', { willReadFrequently: true });
-        if (!ctx) return;
-        ctx.drawImage(img, 0, 0, w, h);
-        const imgData = ctx.getImageData(0, 0, w, h);
+      void captureImageDataFromUrl(activeViewpoint.imageUrl, 360).then((imgData) => {
+        if (cancelled || !imgData) return;
         const { skylineNormY, weights } = extractSkylineWithWeights(imgData, 112);
         const match = matchSkylineToHorizon(
           skylineNormY,
@@ -1311,8 +1400,7 @@ export default function App() {
         setStatusMessage(
           `Auto-aligned photo to LiDAR skyline (${Math.round(match.confidence * 100)}% confidence, ${match.meanErrorDeg.toFixed(1)}° avg ridge error).`
         );
-      };
-      img.src = activeViewpoint.imageUrl;
+      });
       return () => {
         cancelled = true;
       };

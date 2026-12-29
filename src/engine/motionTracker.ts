@@ -154,6 +154,16 @@ function seekVideo(video: HTMLVideoElement, timeSec: number): Promise<void> {
   });
 }
 
+function releaseVideoElement(video: HTMLVideoElement): void {
+  try {
+    video.pause();
+    video.removeAttribute('src');
+    video.load();
+  } catch {
+    // ignore cleanup errors
+  }
+}
+
 /**
  * Samples keyframes across a Pixel pan video and optically tracks cumulative
  * horizontal & vertical camera rotation `(deltaYawDeg, deltaPitchDeg)`.
@@ -164,111 +174,126 @@ export async function trackVideoPanMotion(
   options?: { sampleCount?: number; onProgress?: (fraction: number) => void }
 ): Promise<MotionTrackResult> {
   const video = document.createElement('video');
-  video.src = videoUrl;
   video.muted = true;
   video.playsInline = true;
   video.crossOrigin = 'anonymous';
-  video.preload = 'auto';
+  // Use 'metadata' instead of 'auto' so Chrome streams keyframes on demand via Range
+  // instead of buffering entire 200MB+ 4K Pixel MP4s into mobile RAM.
+  video.preload = 'metadata';
 
-  await new Promise<void>((resolve, reject) => {
-    if (video.readyState >= 2) {
-      resolve();
-      return;
-    }
-    const onReady = () => {
-      cleanup();
-      resolve();
-    };
-    const onErr = () => {
-      cleanup();
-      reject(new Error('Could not load video for motion tracking'));
-    };
-    const cleanup = () => {
-      video.removeEventListener('loadeddata', onReady);
-      video.removeEventListener('canplay', onReady);
-      video.removeEventListener('error', onErr);
-    };
-    video.addEventListener('loadeddata', onReady, { once: true });
-    video.addEventListener('canplay', onReady, { once: true });
-    video.addEventListener('error', onErr, { once: true });
-    video.load();
-  });
-
-  const duration = Math.max(Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 1, 0.2);
-  const aspect = video.videoWidth && video.videoHeight ? video.videoWidth / video.videoHeight : 16 / 9;
-
-  // Use crisp width for both portrait (9:16) and landscape (16:9) Pixel videos
-  const w = aspect < 1 ? 168 : 220;
-  const h = Math.max(96, Math.min(360, Math.round(w / aspect)));
   const canvas = document.createElement('canvas');
-  canvas.width = w;
-  canvas.height = h;
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  if (!ctx) throw new Error('Canvas 2D context unavailable');
 
-  const sampleCount = options?.sampleCount ?? Math.min(48, Math.max(16, Math.round(duration * 3)));
-  const degPerPxX = hfovDeg / w;
-  const vfovDeg = (2 * Math.atan(Math.tan((hfovDeg * Math.PI) / 360) / aspect) * 180) / Math.PI;
-  const degPerPxY = vfovDeg / h;
-  const maxDx = Math.max(24, Math.min(44, Math.floor(w * 0.22)));
-  const maxDy = Math.max(8, Math.min(18, Math.floor(h * 0.08)));
-
-  // Capture ~8 evenly spaced skylines across the pan video for multi-frame panoramic DEM alignment
-  const targetSkylineSamples = Math.min(9, Math.max(4, Math.round(duration * 0.9)));
-  const skylineStride = Math.max(1, Math.floor((sampleCount - 1) / Math.max(1, targetSkylineSamples - 1)));
-
-  const keyframes: PanKeyframe[] = [];
-  const sampledSkylines: VideoSkylineSample[] = [];
-  let prevGray: Float32Array | null = null;
-  let cumYaw = 0;
-  let cumPitch = 0;
-  let maxPitchDelta = 0;
-
-  for (let i = 0; i < sampleCount; i++) {
-    const t = Math.min(duration - 0.03, (duration * i) / Math.max(sampleCount - 1, 1));
-    await seekVideo(video, t);
-    ctx.drawImage(video, 0, 0, w, h);
-    const frame = ctx.getImageData(0, 0, w, h);
-    const currGray = imageDataToGray(frame.data, w, h);
-
-    if (prevGray) {
-      const shift = estimateFrameShift(prevGray, currGray, w, h, maxDx, maxDy);
-      // Only trust shift if correlation is reasonably coherent
-      if (shift.score > 0.25) {
-        cumYaw += shift.dx * degPerPxX;
-        cumPitch -= shift.dy * degPerPxY;
-        maxPitchDelta = Math.max(maxPitchDelta, Math.abs(cumPitch));
-      }
-    }
-
-    const dYaw = Number(cumYaw.toFixed(3));
-    const dPitch = Number(cumPitch.toFixed(3));
-    keyframes.push({
-      timeSec: t,
-      deltaYawDeg: dYaw,
-      deltaPitchDeg: dPitch,
+  try {
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const finish = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(loadTimer);
+        video.removeEventListener('loadeddata', onReady);
+        video.removeEventListener('canplay', onReady);
+        video.removeEventListener('error', onErr);
+        if (err) reject(err);
+        else resolve();
+      };
+      const onReady = () => finish();
+      const onErr = () => finish(new Error('Could not load video for motion tracking'));
+      const loadTimer = window.setTimeout(
+        () => finish(new Error('Timed out loading video for motion tracking')),
+        12000
+      );
+      video.addEventListener('loadeddata', onReady, { once: true });
+      video.addEventListener('canplay', onReady, { once: true });
+      video.addEventListener('error', onErr, { once: true });
+      video.src = videoUrl;
+      video.load();
     });
 
-    if (i % skylineStride === 0 || i === sampleCount - 1) {
-      const { skylineNormY, weights } = extractSkylineWithWeights(frame, 64);
-      sampledSkylines.push({
+    const duration = Math.max(
+      Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 1,
+      0.2
+    );
+    const aspect =
+      video.videoWidth && video.videoHeight ? video.videoWidth / video.videoHeight : 16 / 9;
+
+    // Use crisp width for both portrait (9:16) and landscape (16:9) Pixel videos
+    const w = aspect < 1 ? 168 : 220;
+    const h = Math.max(96, Math.min(360, Math.round(w / aspect)));
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) throw new Error('Canvas 2D context unavailable');
+
+    const sampleCount = options?.sampleCount ?? Math.min(36, Math.max(14, Math.round(duration * 2.5)));
+    const degPerPxX = hfovDeg / w;
+    const vfovDeg = (2 * Math.atan(Math.tan((hfovDeg * Math.PI) / 360) / aspect) * 180) / Math.PI;
+    const degPerPxY = vfovDeg / h;
+    const maxDx = Math.max(24, Math.min(44, Math.floor(w * 0.22)));
+    const maxDy = Math.max(8, Math.min(18, Math.floor(h * 0.08)));
+
+    // Capture ~8 evenly spaced skylines across the pan video for multi-frame panoramic DEM alignment
+    const targetSkylineSamples = Math.min(9, Math.max(4, Math.round(duration * 0.9)));
+    const skylineStride = Math.max(
+      1,
+      Math.floor((sampleCount - 1) / Math.max(1, targetSkylineSamples - 1))
+    );
+
+    const keyframes: PanKeyframe[] = [];
+    const sampledSkylines: VideoSkylineSample[] = [];
+    let prevGray: Float32Array | null = null;
+    let cumYaw = 0;
+    let cumPitch = 0;
+    let maxPitchDelta = 0;
+
+    for (let i = 0; i < sampleCount; i++) {
+      const t = Math.min(duration - 0.03, (duration * i) / Math.max(sampleCount - 1, 1));
+      await seekVideo(video, t);
+      ctx.drawImage(video, 0, 0, w, h);
+      const frame = ctx.getImageData(0, 0, w, h);
+      const currGray = imageDataToGray(frame.data, w, h);
+
+      if (prevGray) {
+        const shift = estimateFrameShift(prevGray, currGray, w, h, maxDx, maxDy);
+        // Only trust shift if correlation is reasonably coherent
+        if (shift.score > 0.25) {
+          cumYaw += shift.dx * degPerPxX;
+          cumPitch -= shift.dy * degPerPxY;
+          maxPitchDelta = Math.max(maxPitchDelta, Math.abs(cumPitch));
+        }
+      }
+
+      const dYaw = Number(cumYaw.toFixed(3));
+      const dPitch = Number(cumPitch.toFixed(3));
+      keyframes.push({
         timeSec: t,
         deltaYawDeg: dYaw,
         deltaPitchDeg: dPitch,
-        skylineNormY,
-        weights,
       });
+
+      if (i % skylineStride === 0 || i === sampleCount - 1) {
+        const { skylineNormY, weights } = extractSkylineWithWeights(frame, 64);
+        sampledSkylines.push({
+          timeSec: t,
+          deltaYawDeg: dYaw,
+          deltaPitchDeg: dPitch,
+          skylineNormY,
+          weights,
+        });
+      }
+
+      prevGray = currGray;
+      options?.onProgress?.((i + 1) / sampleCount);
     }
 
-    prevGray = currGray;
-    options?.onProgress?.((i + 1) / sampleCount);
+    return {
+      keyframes,
+      totalSweepDeg: Number(cumYaw.toFixed(2)),
+      maxPitchDeltaDeg: Number(maxPitchDelta.toFixed(2)),
+      sampledSkylines,
+    };
+  } finally {
+    releaseVideoElement(video);
+    canvas.width = 0;
+    canvas.height = 0;
   }
-
-  video.src = '';
-  return {
-    keyframes,
-    totalSweepDeg: Number(cumYaw.toFixed(2)),
-    maxPitchDeltaDeg: Number(maxPitchDelta.toFixed(2)),
-    sampledSkylines,
-  };
 }

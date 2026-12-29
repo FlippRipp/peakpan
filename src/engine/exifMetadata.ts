@@ -10,6 +10,8 @@ export interface ExifPhotoMetadata {
   creationTimeHasTz?: boolean; // True when derived from OffsetTime* or GPS UTC
   gpsUtcTime?: string;
   cameraModel?: string;
+  width?: number; // Display-oriented width (accounts for EXIF Orientation 5..8)
+  height?: number; // Display-oriented height (accounts for EXIF Orientation 5..8)
 }
 
 /**
@@ -194,8 +196,10 @@ export function parseJpegExifBuffer(buffer: ArrayBuffer): ExifPhotoMetadata {
 
   let offset = 2;
   let tiffStart = -1;
+  let sofWidth = 0;
+  let sofHeight = 0;
 
-  // Locate APP1 (0xFFE1) segment containing "Exif\0\0"
+  // Locate APP1 (0xFFE1) "Exif\0\0" AND JPEG SOF0/SOF2 frame dimensions in a single pass
   while (offset + 4 <= view.byteLength) {
     while (offset < view.byteLength && view.getUint8(offset) === 0xff) {
       if (offset + 1 < view.byteLength && view.getUint8(offset + 1) === 0xff) {
@@ -210,29 +214,48 @@ export function parseJpegExifBuffer(buffer: ArrayBuffer): ExifPhotoMetadata {
     const segLen = view.getUint16(offset + 2);
     if (segLen < 2 || offset + 2 + segLen > view.byteLength) break;
 
-    if (marker === 0xe1 && segLen >= 10) {
+    if (tiffStart < 0 && marker === 0xe1 && segLen >= 10) {
       const header = readAscii(view, offset + 4, 4);
       if (header === 'Exif' && view.getUint16(offset + 8) === 0x0000) {
         tiffStart = offset + 10;
-        break;
       }
+    } else if (
+      sofWidth === 0 &&
+      segLen >= 7 &&
+      ((marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf))
+    ) {
+      sofHeight = view.getUint16(offset + 5);
+      sofWidth = view.getUint16(offset + 7);
     }
+
+    if (tiffStart >= 0 && sofWidth > 0) break;
     offset += 2 + segLen;
   }
 
+  const result: ExifPhotoMetadata = {};
+  if (sofWidth > 0 && sofHeight > 0) {
+    result.width = sofWidth;
+    result.height = sofHeight;
+  }
+
   if (tiffStart < 0 || tiffStart + 8 > view.byteLength) {
-    return {};
+    return result;
   }
 
   const byteOrder = view.getUint16(tiffStart);
   const le = byteOrder === 0x4949; // 'II' = little endian, 'MM' = big endian
-  if (!le && byteOrder !== 0x4d4d) return {};
+  if (!le && byteOrder !== 0x4d4d) return result;
 
   const firstIfdOffset = view.getUint32(tiffStart + 4, le);
-  const result: ExifPhotoMetadata = {};
 
   let exifIfdPointer = 0;
   let gpsIfdPointer = 0;
+  let orientation = 1;
+  let pixelXDim = 0;
+  let pixelYDim = 0;
   let make = '';
   let model = '';
 
@@ -272,6 +295,7 @@ export function parseJpegExifBuffer(buffer: ArrayBuffer): ExifPhotoMetadata {
   readIfd(firstIfdOffset, (tag, _type, count, valOff) => {
     if (tag === 0x010f) make = readAscii(view, valOff, count);
     else if (tag === 0x0110) model = readAscii(view, valOff, count);
+    else if (tag === 0x0112 && valOff + 2 <= view.byteLength) orientation = view.getUint16(valOff, le);
     else if (tag === 0x0132) rawDateTime = readAscii(view, valOff, count);
     else if (tag === 0x8769) exifIfdPointer = view.getUint32(valOff, le);
     else if (tag === 0x8825) gpsIfdPointer = view.getUint32(valOff, le);
@@ -283,7 +307,7 @@ export function parseJpegExifBuffer(buffer: ArrayBuffer): ExifPhotoMetadata {
 
   // Exif SubIFD
   if (exifIfdPointer > 0) {
-    readIfd(exifIfdPointer, (tag, _type, count, valOff) => {
+    readIfd(exifIfdPointer, (tag, type, count, valOff) => {
       if (tag === 0x9003) rawDateTimeOriginal = readAscii(view, valOff, count);
       else if (tag === 0x9004) rawDateTimeDigitized = readAscii(view, valOff, count);
       else if (tag === 0x9010) rawOffsetTime = readAscii(view, valOff, count);
@@ -292,7 +316,21 @@ export function parseJpegExifBuffer(buffer: ArrayBuffer): ExifPhotoMetadata {
       else if (tag === 0x9290) rawSubSecTime = readAscii(view, valOff, count);
       else if (tag === 0x9291) rawSubSecTimeOriginal = readAscii(view, valOff, count);
       else if (tag === 0x9292) rawSubSecTimeDigitized = readAscii(view, valOff, count);
-      else if (tag === 0xa404) {
+      else if (tag === 0xa002) {
+        pixelXDim =
+          type === 3 && valOff + 2 <= view.byteLength
+            ? view.getUint16(valOff, le)
+            : valOff + 4 <= view.byteLength
+              ? view.getUint32(valOff, le)
+              : 0;
+      } else if (tag === 0xa003) {
+        pixelYDim =
+          type === 3 && valOff + 2 <= view.byteLength
+            ? view.getUint16(valOff, le)
+            : valOff + 4 <= view.byteLength
+              ? view.getUint32(valOff, le)
+              : 0;
+      } else if (tag === 0xa404) {
         // DigitalZoomRatio (RATIONAL)
         const dz = readRational(view, valOff, le);
         if (Number.isFinite(dz) && dz > 0 && dz <= 30) {
@@ -313,6 +351,15 @@ export function parseJpegExifBuffer(buffer: ArrayBuffer): ExifPhotoMetadata {
       const hfov = (2 * Math.atan(18 / (result.focalLength35mm * zoom)) * 180) / Math.PI;
       result.hfovDeg = Number(Math.max(5, Math.min(130, hfov)).toFixed(1));
     }
+  }
+
+  // Finalize display-oriented dimensions (swap width/height for EXIF Orientation 5..8)
+  const rawW = sofWidth > 0 ? sofWidth : pixelXDim;
+  const rawH = sofHeight > 0 ? sofHeight : pixelYDim;
+  if (rawW > 0 && rawH > 0) {
+    const swap = orientation >= 5 && orientation <= 8;
+    result.width = swap ? rawH : rawW;
+    result.height = swap ? rawW : rawH;
   }
 
   // Assemble timezone-aware EXIF creationTime (DateTimeOriginal > DateTimeDigitized > DateTime)
