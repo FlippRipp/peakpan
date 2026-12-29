@@ -63,76 +63,168 @@ function formatClockTime(clockMs: number | null): string | null {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(() => reject(new Error(`${label} timed out`)), ms);
+    promise.then(
+      (val) => {
+        window.clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        window.clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
 /**
  * Downscales a full-resolution camera JPEG (e.g. 14MB 50MP Pixel photo) to fit inside
  * a single <=1920px GPU texture, exports a lightweight Blob URL, and runs img.decode()
- * ahead of playback. This eliminates progressive scanline loading, snapping, and
- * Android Chrome GPU texture-tile black seam lines during smooth opacity/Ken Burns fades.
+ * ahead of playback. Uses subsampled `createImageBitmap` + hard timeouts so huge photos
+ * never OOM or deadlock playback on Android Chrome.
  */
 async function predecodePhotoAsset(
   sourceUrl: string,
-  maxLongEdge: number
-): Promise<{ url: string; objectUrl: boolean; warmImg: HTMLImageElement }> {
-  const rawImg = new Image();
-  rawImg.decoding = 'async';
-  rawImg.src = sourceUrl;
-  try {
-    await rawImg.decode();
-  } catch {
-    await new Promise<void>((resolve, reject) => {
-      rawImg.onload = () => resolve();
-      rawImg.onerror = () => reject(new Error('Image load failed'));
-    });
-  }
-
-  const nw = rawImg.naturalWidth || 1920;
-  const nh = rawImg.naturalHeight || 1080;
-  const longEdge = Math.max(nw, nh);
-
-  // If already small enough for a single GPU texture, reuse directly while keeping warmImg decoded
-  if (longEdge <= maxLongEdge) {
-    return { url: sourceUrl, objectUrl: false, warmImg: rawImg };
-  }
-
-  const scale = maxLongEdge / longEdge;
-  const tw = Math.max(2, Math.round(nw * scale));
-  const th = Math.max(2, Math.round(nh * scale));
+  maxLongEdge: number,
+  knownW?: number,
+  knownH?: number,
+  timeoutMs = 4500
+): Promise<{ url: string; objectUrl: boolean; warmImg: HTMLImageElement | null }> {
+  const controller = new AbortController();
+  const abortTimer = window.setTimeout(() => controller.abort(), timeoutMs);
 
   const canvas = document.createElement('canvas');
-  canvas.width = tw;
-  canvas.height = th;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) {
+  let bitmap: ImageBitmap | null = null;
+
+  try {
+    // Fast low-RAM path: let Skia subsample-decode directly to <= maxLongEdge!
+    if (typeof createImageBitmap === 'function') {
+      const res = await fetch(sourceUrl, { signal: controller.signal });
+      if (res.ok) {
+        const srcBlob = await res.blob();
+        const needsKnownShrink =
+          knownW && knownH && Math.max(knownW, knownH) > maxLongEdge;
+        const resizeOpts: ImageBitmapOptions | undefined = needsKnownShrink
+          ? knownW >= knownH
+            ? { resizeWidth: maxLongEdge, resizeQuality: 'medium' }
+            : { resizeHeight: maxLongEdge, resizeQuality: 'medium' }
+          : undefined;
+
+        bitmap = await withTimeout(
+          resizeOpts ? createImageBitmap(srcBlob, resizeOpts) : createImageBitmap(srcBlob),
+          timeoutMs,
+          'createImageBitmap'
+        );
+
+        const bw = bitmap.width || maxLongEdge;
+        const bh = bitmap.height || maxLongEdge;
+        const longEdge = Math.max(bw, bh);
+        const scale = longEdge > maxLongEdge ? maxLongEdge / longEdge : 1;
+        const tw = Math.max(2, Math.round(bw * scale));
+        const th = Math.max(2, Math.round(bh * scale));
+
+        canvas.width = tw;
+        canvas.height = th;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = 'high';
+          ctx.drawImage(bitmap, 0, 0, tw, th);
+          bitmap.close();
+          bitmap = null;
+
+          const outBlob = await withTimeout(
+            new Promise<Blob | null>((resolve) =>
+              canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.9)
+            ),
+            2500,
+            'canvas.toBlob'
+          );
+          canvas.width = 0;
+          canvas.height = 0;
+
+          if (outBlob) {
+            const blobUrl = URL.createObjectURL(outBlob);
+            const warmImg = new Image();
+            warmImg.decoding = 'sync';
+            warmImg.src = blobUrl;
+            try {
+              await withTimeout(warmImg.decode(), 1500, 'warmImg.decode');
+            } catch {
+              // Blob URL is already local & tiny; render immediately
+            }
+            return { url: blobUrl, objectUrl: true, warmImg };
+          }
+        }
+      }
+    }
+
+    // Fallback HTMLImageElement path with strict timeout
+    const rawImg = new Image();
+    rawImg.decoding = 'async';
+    rawImg.src = sourceUrl;
+    await withTimeout(
+      rawImg.decode().catch(
+        () =>
+          new Promise<void>((resolve, reject) => {
+            rawImg.onload = () => resolve();
+            rawImg.onerror = () => reject(new Error('Image load failed'));
+          })
+      ),
+      timeoutMs,
+      'rawImg.decode'
+    );
+
+    const nw = rawImg.naturalWidth || 1920;
+    const nh = rawImg.naturalHeight || 1080;
+    const longEdge = Math.max(nw, nh);
+    if (longEdge <= maxLongEdge) {
+      return { url: sourceUrl, objectUrl: false, warmImg: rawImg };
+    }
+
+    const scale = maxLongEdge / longEdge;
+    const tw = Math.max(2, Math.round(nw * scale));
+    const th = Math.max(2, Math.round(nh * scale));
+    canvas.width = tw;
+    canvas.height = th;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      return { url: sourceUrl, objectUrl: false, warmImg: rawImg };
+    }
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(rawImg, 0, 0, tw, th);
+
+    const outBlob = await withTimeout(
+      new Promise<Blob | null>((resolve) =>
+        canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.9)
+      ),
+      2500,
+      'canvas.toBlob'
+    );
+    if (!outBlob) {
+      return { url: sourceUrl, objectUrl: false, warmImg: rawImg };
+    }
+    rawImg.src = '';
+
+    const blobUrl = URL.createObjectURL(outBlob);
+    const warmImg = new Image();
+    warmImg.decoding = 'sync';
+    warmImg.src = blobUrl;
+    try {
+      await withTimeout(warmImg.decode(), 1500, 'warmImg.decode');
+    } catch {
+      // ignore
+    }
+    return { url: blobUrl, objectUrl: true, warmImg };
+  } finally {
+    window.clearTimeout(abortTimer);
+    bitmap?.close();
     canvas.width = 0;
     canvas.height = 0;
-    return { url: sourceUrl, objectUrl: false, warmImg: rawImg };
   }
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(rawImg, 0, 0, tw, th);
-
-  const blob = await new Promise<Blob | null>((resolve) =>
-    canvas.toBlob((b) => resolve(b), 'image/jpeg', 0.92)
-  );
-  canvas.width = 0;
-  canvas.height = 0;
-
-  if (!blob) {
-    return { url: sourceUrl, objectUrl: false, warmImg: rawImg };
-  }
-  // Release the huge 12-50MP decoded bitmap immediately now that we have the <=1920px JPEG blob
-  rawImg.src = '';
-
-  const blobUrl = URL.createObjectURL(blob);
-  const warmImg = new Image();
-  warmImg.decoding = 'sync';
-  warmImg.src = blobUrl;
-  try {
-    await warmImg.decode();
-  } catch {
-    // ignore; image is already local blob
-  }
-  return { url: blobUrl, objectUrl: true, warmImg };
 }
 
 function buildConeGeoJson(
@@ -388,7 +480,15 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
   const lastConeKeyRef = useRef<string>('');
   const lastIconScaleRef = useRef<number>(-1);
   const decodedPhotoRef = useRef<Record<string, string>>({});
-  const warmImagesRef = useRef<Map<string, HTMLImageElement>>(new Map());
+  const decodedAssetsRef = useRef<
+    Map<string, { url: string; objectUrl: boolean; warmImg: HTMLImageElement | null }>
+  >(new Map());
+  const photoQueueRef = useRef<ReplayStopItem[]>([]);
+  const photoInFlightRef = useRef<Set<string>>(new Set());
+  const activeClusterRef = useRef<number>(0);
+  const photoGateWaitRef = useRef<{ id: string | null; sec: number }>({ id: null, sec: 0 });
+  const videoGateWaitRef = useRef<{ id: string | null; sec: number }>({ id: null, sec: 0 });
+  const activeGenRef = useRef<{ active: boolean }>({ active: true });
   const hideTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -402,64 +502,156 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
     }
   }, [speedIdx]);
 
-  // Pre-decode & single-texture downscale all photos in chronological order ahead of camera arrival!
-  useEffect(() => {
-    let cancelled = false;
-    const createdBlobUrls: string[] = [];
-    const warmMap = warmImagesRef.current;
-
-    const photoStops: ReplayStopItem[] = [];
-    for (const c of plan.clusters) {
-      for (const s of c.stops) {
-        if (s.viewpoint.source === 'photo' && s.viewpoint.imageUrl) {
-          photoStops.push(s);
-        }
-      }
-    }
-
-    if (photoStops.length === 0) return;
-
+  // Priority-front, concurrency-2, LRU-bounded (max 6) photo pre-decoder:
+  // - Prioritizes the current & upcoming stops immediately (including after Next/Prev/Scrub!)
+  // - Never lets one slow/corrupt photo block subsequent photos
+  // - Evicts old blobs so 40-photo hikes stay well within mobile GPU RAM limits
+  const pumpPhotoDecodeQueue = useCallback(() => {
+    const MAX_CONCURRENT = 2;
+    const MAX_CACHED_PHOTOS = 6;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const maxLongEdge = Math.min(
       1920,
       Math.max(1080, Math.round(Math.max(window.innerWidth, window.innerHeight) * dpr))
     );
 
-    (async () => {
-      for (const stop of photoStops) {
-        if (cancelled) break;
-        const srcUrl = stop.viewpoint.imageUrl!;
-        try {
-          const asset = await predecodePhotoAsset(srcUrl, maxLongEdge);
-          if (cancelled) {
-            if (asset.objectUrl) URL.revokeObjectURL(asset.url);
-            break;
-          }
-          if (asset.objectUrl) createdBlobUrls.push(asset.url);
-          warmMap.set(stop.viewpoint.id, asset.warmImg);
-          decodedPhotoRef.current = {
-            ...decodedPhotoRef.current,
-            [stop.viewpoint.id]: asset.url,
-          };
-          setDecodedPhotoMap(decodedPhotoRef.current);
-        } catch {
-          // Fallback to original URL if canvas/blob fails
-          decodedPhotoRef.current = {
-            ...decodedPhotoRef.current,
-            [stop.viewpoint.id]: srcUrl,
-          };
-          setDecodedPhotoMap(decodedPhotoRef.current);
-        }
+    const drain = () => {
+      while (photoInFlightRef.current.size < MAX_CONCURRENT && photoQueueRef.current.length > 0) {
+        const stop = photoQueueRef.current.shift()!;
+        const vp = stop.viewpoint;
+        if (vp.source !== 'photo' || !vp.imageUrl) continue;
+        if (decodedPhotoRef.current[vp.id] || photoInFlightRef.current.has(vp.id)) continue;
+
+        const token = activeGenRef.current;
+        const srcUrl = vp.imageUrl;
+        photoInFlightRef.current.add(vp.id);
+
+        void predecodePhotoAsset(srcUrl, maxLongEdge, vp.width, vp.height, 4500)
+          .then((asset) => {
+            if (!token.active) {
+              if (asset.objectUrl) URL.revokeObjectURL(asset.url);
+              if (asset.warmImg) asset.warmImg.src = '';
+              return;
+            }
+            const cache = decodedAssetsRef.current;
+            cache.delete(vp.id);
+            cache.set(vp.id, asset);
+
+            // Evict oldest photos outside current cluster when cache exceeds MAX_CACHED_PHOTOS
+            const activeCluster = plan.clusters[activeClusterRef.current];
+            const protectedIds = new Set(activeCluster?.stops.map((s) => s.viewpoint.id) ?? []);
+            protectedIds.add(vp.id);
+            for (const [oldId, oldAsset] of cache) {
+              if (cache.size <= MAX_CACHED_PHOTOS) break;
+              if (protectedIds.has(oldId)) continue;
+              if (oldAsset.objectUrl) URL.revokeObjectURL(oldAsset.url);
+              if (oldAsset.warmImg) oldAsset.warmImg.src = '';
+              cache.delete(oldId);
+            }
+
+            const nextMap: Record<string, string> = {};
+            for (const [k, v] of cache) nextMap[k] = v.url;
+            decodedPhotoRef.current = nextMap;
+            setDecodedPhotoMap(nextMap);
+          })
+          .catch(() => {
+            if (!token.active) return;
+            // Graceful fallback to original URL so a bad/slow photo never stalls playback or skips
+            const cache = decodedAssetsRef.current;
+            cache.set(vp.id, { url: srcUrl, objectUrl: false, warmImg: null });
+            const nextMap: Record<string, string> = {};
+            for (const [k, v] of cache) nextMap[k] = v.url;
+            decodedPhotoRef.current = nextMap;
+            setDecodedPhotoMap(nextMap);
+          })
+          .finally(() => {
+            photoInFlightRef.current.delete(vp.id);
+            if (token.active && photoQueueRef.current.length > 0) {
+              drain();
+            }
+          });
       }
-    })();
+    };
+
+    drain();
+  }, [plan]);
+
+  const enqueuePhotoDecode = useCallback(
+    (stop: ReplayStopItem, highPriority = false) => {
+      const vp = stop.viewpoint;
+      if (vp.source !== 'photo' || !vp.imageUrl) return;
+      if (decodedPhotoRef.current[vp.id]) {
+        // Refresh LRU recency
+        const existing = decodedAssetsRef.current.get(vp.id);
+        if (existing) {
+          decodedAssetsRef.current.delete(vp.id);
+          decodedAssetsRef.current.set(vp.id, existing);
+        }
+        return;
+      }
+      if (photoInFlightRef.current.has(vp.id)) return;
+      const existingIdx = photoQueueRef.current.findIndex((s) => s.viewpoint.id === vp.id);
+      if (existingIdx >= 0) {
+        if (!highPriority || existingIdx === 0) return;
+        photoQueueRef.current.splice(existingIdx, 1);
+      }
+      if (highPriority) {
+        photoQueueRef.current.unshift(stop);
+      } else {
+        photoQueueRef.current.push(stop);
+      }
+      pumpPhotoDecodeQueue();
+    },
+    [pumpPhotoDecodeQueue]
+  );
+
+  const prewarmAroundCluster = useCallback(
+    (clusterIdx: number) => {
+      activeClusterRef.current = clusterIdx;
+      const upcoming: ReplayStopItem[] = [];
+      for (let c = clusterIdx; c < Math.min(plan.clusters.length, clusterIdx + 3); c++) {
+        for (const s of plan.clusters[c].stops) {
+          if (s.viewpoint.source === 'photo' && s.viewpoint.imageUrl) {
+            upcoming.push(s);
+            if (upcoming.length >= 4) break;
+          }
+        }
+        if (upcoming.length >= 4) break;
+      }
+      // Enqueue in reverse with highPriority so the immediate target stop lands at index 0
+      for (let i = upcoming.length - 1; i >= 0; i--) {
+        enqueuePhotoDecode(upcoming[i], true);
+      }
+    },
+    [plan.clusters, enqueuePhotoDecode]
+  );
+
+  // Clean up all cached photo blobs whenever Replay unmounts or plan changes
+  useEffect(() => {
+    const token = { active: true };
+    activeGenRef.current = token;
+    const assets = decodedAssetsRef.current;
+    const queue = photoQueueRef.current;
+    const inFlight = photoInFlightRef.current;
+    prewarmAroundCluster(0);
 
     return () => {
-      cancelled = true;
-      for (const u of createdBlobUrls) URL.revokeObjectURL(u);
-      warmMap.clear();
+      token.active = false;
+      queue.length = 0;
+      inFlight.clear();
+      for (const a of assets.values()) {
+        if (a.objectUrl) URL.revokeObjectURL(a.url);
+        if (a.warmImg) a.warmImg.src = '';
+      }
+      assets.clear();
       decodedPhotoRef.current = {};
     };
-  }, [plan]);
+  }, [plan, prewarmAroundCluster]);
+
+  // Keep upcoming window pre-decoded as Replay progresses through clusters
+  useEffect(() => {
+    prewarmAroundCluster(frame.activeClusterIndex);
+  }, [frame.activeClusterIndex, prewarmAroundCluster]);
 
   // Auto-hide controls after 3.2s while playing
   const scheduleAutoHide = useCallback(() => {
@@ -1002,8 +1194,8 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
         curSeg &&
         vid;
 
-      // Zero-snap photo gate: if about to begin fading in a photo that is still decoding,
-      // hold cleanly on the aligned 3D viewpoint for a fraction of a second until decoded!
+      // Zero-snap photo gate: if about to fade in a photo still decoding, prioritize it immediately
+      // and hold cleanly for at most 1.8s (never deadlock playback if a photo is slow/corrupt!)
       const nextTimeCandidate = replayTimeRef.current + dt * speedRef.current;
       const nextEvalPreview = evaluateReplayFrame(plan, nextTimeCandidate);
       const upcomingPhoto =
@@ -1014,15 +1206,33 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
       const photoStillDecoding =
         upcomingPhoto !== null && !decodedPhotoRef.current[upcomingPhoto.viewpoint.id];
 
-      if (photoStillDecoding) {
-        const holdFrame = evaluateReplayFrame(plan, replayTimeRef.current);
-        syncMapToFrame(holdFrame, dt, false);
-        rafId = window.requestAnimationFrame(tick);
-        return;
+      if (photoStillDecoding && upcomingPhoto) {
+        enqueuePhotoDecode(upcomingPhoto, true);
+        if (photoGateWaitRef.current.id !== upcomingPhoto.viewpoint.id) {
+          photoGateWaitRef.current = { id: upcomingPhoto.viewpoint.id, sec: 0 };
+        }
+        photoGateWaitRef.current.sec += dt;
+        if (photoGateWaitRef.current.sec < 1.8) {
+          const holdFrame = evaluateReplayFrame(plan, replayTimeRef.current);
+          syncMapToFrame(holdFrame, dt, false);
+          rafId = window.requestAnimationFrame(tick);
+          return;
+        }
+        // Timed out waiting for predecode -> fall back to direct src immediately and continue!
+        if (upcomingPhoto.viewpoint.imageUrl) {
+          decodedPhotoRef.current = {
+            ...decodedPhotoRef.current,
+            [upcomingPhoto.viewpoint.id]: upcomingPhoto.viewpoint.imageUrl,
+          };
+        }
+      } else if (!upcomingPhoto) {
+        photoGateWaitRef.current = { id: null, sec: 0 };
       }
 
       if (isRealVideoMedia && vid && curSeg) {
+        const vidId = curEval.media.activeStop?.viewpoint.id ?? null;
         if (vid.ended || vid.error) {
+          videoGateWaitRef.current = { id: null, sec: 0 };
           replayTimeRef.current = curSeg.endSec + 0.001;
         } else {
           // Self-healing play kick in case video mounted or finished buffering after segment start
@@ -1030,19 +1240,30 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
             tryPlayVideo(vid);
           }
           if (!vid.paused && vid.readyState >= 2) {
+            videoGateWaitRef.current = { id: null, sec: 0 };
             const targetT = curSeg.startSec + vid.currentTime;
             replayTimeRef.current = Math.min(
               curSeg.endSec - 0.01,
               Math.max(replayTimeRef.current, targetT)
             );
           } else if (vid.readyState < 2) {
-            // Hold cleanly while initial video frame decodes so it fades in from frame 0
-            replayTimeRef.current = Math.max(replayTimeRef.current, curSeg.startSec + 0.001);
+            if (videoGateWaitRef.current.id !== vidId) {
+              videoGateWaitRef.current = { id: vidId, sec: 0 };
+            }
+            videoGateWaitRef.current.sec += dt;
+            if (videoGateWaitRef.current.sec < 4.0) {
+              // Hold cleanly while initial video frame decodes so it fades in from frame 0
+              replayTimeRef.current = Math.max(replayTimeRef.current, curSeg.startSec + 0.001);
+            } else {
+              // Bounded fallback so an unreadable/stalled video never freezes Replay
+              replayTimeRef.current += dt * speedRef.current;
+            }
           } else {
             replayTimeRef.current += dt * speedRef.current * 0.25;
           }
         }
       } else {
+        videoGateWaitRef.current = { id: null, sec: 0 };
         replayTimeRef.current += dt * speedRef.current;
       }
 
@@ -1065,13 +1286,17 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
 
     rafId = window.requestAnimationFrame(tick);
     return () => window.cancelAnimationFrame(rafId);
-  }, [isPlaying, plan, syncMapToFrame, tryPlayVideo]);
+  }, [isPlaying, plan, syncMapToFrame, tryPlayVideo, enqueuePhotoDecode]);
 
   const seekTo = useCallback(
     (targetTimeSec: number, autoPlay?: boolean) => {
       const clamped = Math.max(0, Math.min(plan.totalDurationSec, targetTimeSec));
       replayTimeRef.current = clamped;
+      photoGateWaitRef.current = { id: null, sec: 0 };
+      videoGateWaitRef.current = { id: null, sec: 0 };
+      playPendingRef.current = false;
       const next = evaluateReplayFrame(plan, clamped);
+      prewarmAroundCluster(next.activeClusterIndex);
       syncMapToFrame(next, 0.016, true);
       setFrame(next);
 
@@ -1091,7 +1316,7 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
       }
       bumpControls();
     },
-    [plan, syncMapToFrame, bumpControls]
+    [plan, syncMapToFrame, bumpControls, prewarmAroundCluster]
   );
 
   const handleTogglePlay = useCallback(() => {
@@ -1150,13 +1375,14 @@ export const HikeReplayModal: React.FC<HikeReplayModalProps> = ({
   ) => {
     const vp = stop.viewpoint;
     if (vp.source === 'photo' && vp.imageUrl) {
+      const hasPredecoded = Boolean(decodedPhotoMap[vp.id]);
       const predecodedSrc = decodedPhotoMap[vp.id] ?? vp.imageUrl;
       return (
         <img
           key={vp.id}
           src={predecodedSrc}
           alt={vp.name}
-          decoding="sync"
+          decoding={hasPredecoded ? 'sync' : 'async'}
           className="replay-media-el"
           style={{
             opacity,
